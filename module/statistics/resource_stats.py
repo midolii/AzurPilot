@@ -22,10 +22,6 @@ def _database():
     return for_legacy_path(_LOCAL_DB, 'statistics')
 
 
-def _connect() -> sqlite3.Connection:
-    return _database().connect()
-
-
 # Dashboard 使用的资源名称与数据库列名保持在同一处，供区间聚合复用。
 RESOURCE_COLUMNS = {
     'Oil': 'oil',
@@ -42,6 +38,15 @@ RESOURCE_COLUMNS = {
     'YellowCoin': 'yellow_coin',
     'PurpleCoin': 'purple_coin',
 }
+
+# 快照写入语句写成完整字面量，数值全部走命名参数绑定；
+# 列顺序须与 RESOURCE_COLUMNS 一致，由 tests/test_resource_snapshot_sql.py 校验
+_SNAPSHOT_INSERT_SQL = (
+    'INSERT INTO resource_snapshots '
+    '(instance,ts,oil,coin,gem,pt,cube,core,medal,merit,guild_coin,action_point,action_point_total,yellow_coin,purple_coin) '
+    'VALUES (:instance,:ts,:oil,:coin,:gem,:pt,:cube,:core,:medal,:merit,:guild_coin,:action_point,'
+    ':action_point_total,:yellow_coin,:purple_coin)'
+)
 
 
 def _ensure_table():
@@ -63,29 +68,74 @@ def _overlay_opsi_snapshot(row: Dict[str, Any]) -> Dict[str, Any]:
     return row
 
 
-def record_resource_snapshot(instance: str, resources: Dict[str, Any], *, observed_at: datetime = None) -> bool:
-    """以同一事务保存各项资源的当前读数。"""
+def _snapshot_row(instance: str, resources: Dict[str, Any], observed_at: datetime = None) -> Dict[str, Any]:
+    """把资源读数整理成一行快照，未读到的资源留空。"""
+    row = {'instance': instance, 'ts': (observed_at or datetime.now()).isoformat()}
+    row.update({column: resources.get(name) for name, column in RESOURCE_COLUMNS.items()})
+    return row
+
+
+def _apply_snapshot(connection, instance, row, provided, carry_forward):
+    """在给定事务内写入一行快照；同一批次的顺序写入与逐条写入语义一致。"""
     from module.persistence.database import register_instance
+    # 队列直接进入批处理事务，不经过 _ensure_table；兼容原版已创建的总库。
+    columns = {item[1] for item in connection.execute('PRAGMA table_info(resource_snapshots)')}
+    if 'action_point_total' not in columns:
+        connection.execute('ALTER TABLE resource_snapshots ADD COLUMN action_point_total INTEGER')
+    register_instance(connection, instance)
+    if carry_forward:
+        latest = connection.execute('SELECT * FROM resource_snapshots WHERE instance = ? ORDER BY id DESC LIMIT 1',
+                                    (instance,)).fetchone()
+        if latest is not None:
+            for name, column in RESOURCE_COLUMNS.items():
+                if name not in provided:
+                    row[column] = latest[column]
+    connection.execute(_SNAPSHOT_INSERT_SQL, row)
+
+
+def record_resource_snapshot(instance: str, resources: Dict[str, Any], *, observed_at: datetime = None,
+                             carry_forward: bool = False) -> bool:
+    """以同一事务保存各项资源的当前读数。
+
+    Args:
+        instance: 实例名称。
+        resources: 资源名到读数的映射。
+        observed_at: 采样时间，缺省为当前时间。
+        carry_forward: 为 True 时只写入 ``resources`` 中给出的资源，其余列沿用该实例最近一行快照；
+            首行没有可沿用的值时留空，不把从未读取的资源记成 0。
+            运行中各个配置对象（例如战役使用的配置副本）的 Dashboard 值可能已过期，
+            用它们补全整行会让曲线出现一个点的旧值尖刺。
+    """
     try:
         _ensure_table()
-        row = {'instance': instance, 'ts': (observed_at or datetime.now()).isoformat()}
-        row.update({column: resources.get(name) for name, column in RESOURCE_COLUMNS.items()})
-        with _local_lock, _connect() as conn:
-            register_instance(conn, instance)
-            columns = ','.join(row)
-            values = ','.join(':' + name for name in row)
-            conn.execute(f'INSERT INTO resource_snapshots ({columns}) VALUES ({values})', row)
+        row = _snapshot_row(instance, resources, observed_at)
+        with _local_lock, _database().transaction() as conn:
+            _apply_snapshot(conn, instance, row, frozenset(resources), carry_forward)
         return True
     except Exception as error:
         logger.warning(f'[统计-资源] 记录资源快照失败: {type(error).__name__}')
         return False
 
 
-def async_record_resource_snapshot(instance: str, resources: Dict[str, Any], *, observed_at: datetime = None):
+def queue_resource_snapshot(instance: str, resources: Dict[str, Any], *, observed_at: datetime = None,
+                            carry_forward: bool = False) -> bool:
+    """把资源快照排队，由后台窗口合并成一次事务落库；调用方立即返回。"""
+    from module.persistence.write_queue import write_queue
+    row = _snapshot_row(instance, resources, observed_at)
+    provided = frozenset(resources)
+    write_queue.enqueue(
+        'append', None,
+        lambda connection: _apply_snapshot(connection, instance, row, provided, carry_forward),
+        directory=_database().directory)
+    return True
+
+
+def async_record_resource_snapshot(instance: str, resources: Dict[str, Any], *, observed_at: datetime = None,
+                                   carry_forward: bool = False):
     """固定主线程采样值与时间后排队，不向后台传递可变配置对象。"""
     from module.base.async_executor import async_executor
     future = async_executor.submit(record_resource_snapshot, instance, dict(resources),
-                                   observed_at=observed_at or datetime.now())
+                                   observed_at=observed_at or datetime.now(), carry_forward=carry_forward)
 
     def finished(result):
         if result.cancelled() or result.exception() is not None:

@@ -6,6 +6,7 @@
 from module.island_fishery.assets import *
 from module.island_rancher.assets import *
 from module.island.island import *
+from module.island.island_fish_meat import FISH_MEAT_SOURCES, FRESHWATER_FISH_MEAT, SALTWATER_FISH_MEAT, IslandFishMeatExchange
 from module.base.button import Button
 
 def _click_area(device, area):
@@ -49,7 +50,22 @@ from module.logger import logger
 DISPATCH_STAMINA_MIN = 98
 
 
-class IslandFishery(Island, WarehouseOCR, LoginHandler):
+# 可兑换鱼肉的鱼：渔场产品名 -> 物品 ID（兑换时按对应的养殖底线保留）
+FISH_MEAT_FISH_IDS = {
+    'catfish': 5002,
+    'koi_carp': 5003,
+    'common_carp': 5004,
+    'bass': 5007,
+    'mackerel': 5102,
+    'tuna': 5103,
+    'salmon': 5104,
+    'red_sea_bream': 5105,
+    'black_porgy': 5106,
+    'yellowfin_tuna': 5107,
+}
+
+
+class IslandFishery(Island, WarehouseOCR, LoginHandler, IslandFishMeatExchange):
     """岛屿渔场自动化管理器。
 
     继承 Island（岛屿基础操作）、WarehouseOCR（仓库 OCR 识别）和
@@ -59,7 +75,8 @@ class IslandFishery(Island, WarehouseOCR, LoginHandler):
         dispatch_stamina_min (int): 角色派遣最低体力阈值。
         fishery_positions (int): 渔场岗位配置数量。
         fishery_threshold (dict): 各鱼获库存最低阈值配置。
-        plant_yellowfin_tuna (int): 默认养殖黄鳍金枪鱼的目标岗位数。
+        plant_yellowfin_tuna (int): 默认产品的目标岗位数（配置名沿用 PlantYellowfinTuna）。
+        default_fish (str): 所有底线达标后，空闲岗位养殖的默认产品。
         rancher_filter (str): 渔场角色筛选配置。
         FISHERY_ITEMS (list): 渔场产品及其对应商店、产量与页签配置。
         name_to_config (dict): 产品内部名称到配置的映射。
@@ -73,33 +90,50 @@ class IslandFishery(Island, WarehouseOCR, LoginHandler):
         WarehouseOCR.__init__(self)
         self.dispatch_stamina_min = DISPATCH_STAMINA_MIN
         self.fishery_positions = self.config.IslandFishery_Positions
+        # 顺序与游戏内渔场产品列表一致
         self.fishery_threshold = {
-            'bass': self.config.IslandFishery_MinBass,
-            'yellowfin_tuna': self.config.IslandFishery_MinYellowfinTuna,
             'shell': self.config.IslandFishery_MinShell,
+            'catfish': self.config.IslandFishery_MinCatfish,
+            'koi_carp': self.config.IslandFishery_MinKoiCarp,
+            'common_carp': self.config.IslandFishery_MinCommonCarp,
             'shrimp': self.config.IslandFishery_MinShrimp,
-            'crab': self.config.IslandFishery_MinCrab,
             'crayfish': self.config.IslandFishery_MinCrayfish,
+            'bass': self.config.IslandFishery_MinBass,
+            'crab': self.config.IslandFishery_MinCrab,
             'squid': self.config.IslandFishery_MinSquid,
+            'mackerel': self.config.IslandFishery_MinMackerel,
+            'tuna': self.config.IslandFishery_MinTuna,
+            'salmon': self.config.IslandFishery_MinSalmon,
+            'red_sea_bream': self.config.IslandFishery_MinRedSeaBream,
+            'black_porgy': self.config.IslandFishery_MinBlackPorgy,
+            'yellowfin_tuna': self.config.IslandFishery_MinYellowfinTuna,
             'sea_cucumber': self.config.IslandFishery_MinSeaCucumber,
         }
         self.plant_yellowfin_tuna = self.config.IslandFishery_PlantYellowfinTuna
+        self.default_fish = self.config.IslandFishery_DefaultFish
         self.rancher_filter = self.config.IslandFishery_RancherFilter
 
         # 产品配置
+        # 顺序与游戏内渔场产品列表一致。鲶鱼、鲫鱼、鲤鱼、马鲛鱼、金枪鱼、三文鱼、红鲷鱼的识别图取自国际服截图
+        # （国服同名图为同一截图，供 button_extract 识别）；尚无岗位“生产中”图，工作中的岗位按未知产品处理。
+        # 黑鲷鱼该账号未解锁、没有截图，暂不支持
         self.FISHERY_ITEMS = [
-            {'cn_name': '鲈鱼', 'name': 'bass', 'template': TEMPLATE_BASS, 'var_name': 'bass',
-             'selection': SELECT_BASS, 'selection_check': SELECT_BASS_CHECK,
-             'post_action': POST_BASS, 'category': 'fishery',
-             'shop': SHOP_FRY_BASS, 'tab': 'freshwater', 'yield': 6, 'buy_max': 4},
-            {'cn_name': '黄鳍金枪鱼', 'name': 'yellowfin_tuna', 'template': TEMPLATE_YELLOWFIN_TUNA, 'var_name': 'yellowfin_tuna',
-             'selection': SELECT_YELLOWFIN_TUNA, 'selection_check': SELECT_YELLOWFIN_TUNA_CHECK,
-             'post_action': POST_YELLOWFIN_TUNA, 'category': 'fishery',
-             'shop': SHOP_FRY_YELLOWFIN_TUNA, 'tab': 'seawater', 'yield': 2, 'buy_max': 4},
             {'cn_name': '贝壳', 'name': 'shell', 'template': TEMPLATE_SHELL, 'var_name': 'shell',
              'selection': SELECT_SHELL, 'selection_check': SELECT_SHELL_CHECK,
              'post_action': POST_SHELL, 'category': 'fishery',
              'shop': SHOP_FRY_SHELL, 'tab': 'other', 'yield': 10, 'buy_max': 4},
+            {'cn_name': '鲶鱼', 'name': 'catfish', 'template': TEMPLATE_CATFISH, 'var_name': 'catfish',
+             'selection': SELECT_CATFISH, 'selection_check': SELECT_CATFISH_CHECK,
+             'post_action': None, 'category': 'fishery',
+             'shop': SHOP_FRY_CATFISH, 'tab': 'freshwater', 'yield': 2, 'buy_max': 4},
+            {'cn_name': '鲤鱼', 'name': 'koi_carp', 'template': TEMPLATE_KOI_CARP, 'var_name': 'koi_carp',
+             'selection': SELECT_KOI_CARP, 'selection_check': SELECT_KOI_CARP_CHECK,
+             'post_action': None, 'category': 'fishery',
+             'shop': SHOP_FRY_KOI_CARP, 'tab': 'freshwater', 'yield': 4, 'buy_max': 4},
+            {'cn_name': '鲫鱼', 'name': 'common_carp', 'template': TEMPLATE_COMMON_CARP, 'var_name': 'common_carp',
+             'selection': SELECT_COMMON_CARP, 'selection_check': SELECT_COMMON_CARP_CHECK,
+             'post_action': None, 'category': 'fishery',
+             'shop': SHOP_FRY_COMMON_CARP, 'tab': 'freshwater', 'yield': 6, 'buy_max': 4},
             {'cn_name': '小河虾', 'name': 'shrimp', 'template': TEMPLATE_SHRIMP, 'var_name': 'shrimp',
              'selection': SELECT_SHRIMP, 'selection_check': SELECT_SHRIMP_CHECK,
              'post_action': POST_SHRIMP, 'category': 'fishery',
@@ -108,6 +142,10 @@ class IslandFishery(Island, WarehouseOCR, LoginHandler):
              'selection': SELECT_CRAYFISH, 'selection_check': SELECT_CRAYFISH_CHECK,
              'post_action': POST_CRAYFISH, 'category': 'fishery',
              'shop': SHOP_FRY_CRAYFISH, 'tab': 'other', 'yield': 8, 'buy_max': 4},
+            {'cn_name': '鲈鱼', 'name': 'bass', 'template': TEMPLATE_BASS, 'var_name': 'bass',
+             'selection': SELECT_BASS, 'selection_check': SELECT_BASS_CHECK,
+             'post_action': POST_BASS, 'category': 'fishery',
+             'shop': SHOP_FRY_BASS, 'tab': 'freshwater', 'yield': 6, 'buy_max': 4},
             {'cn_name': '螃蟹', 'name': 'crab', 'template': TEMPLATE_CRAB, 'var_name': 'crab',
              'selection': SELECT_CRAB, 'selection_check': SELECT_CRAB_CHECK,
              'post_action': POST_CRAB, 'category': 'fishery',
@@ -116,6 +154,30 @@ class IslandFishery(Island, WarehouseOCR, LoginHandler):
              'selection': SELECT_SQUID, 'selection_check': SELECT_SQUID_CHECK,
              'post_action': POST_SQUID, 'category': 'fishery',
              'shop': SHOP_FRY_SQUID, 'tab': 'other', 'yield': 4, 'buy_max': 4},
+            {'cn_name': '马鲛鱼', 'name': 'mackerel', 'template': TEMPLATE_MACKEREL, 'var_name': 'mackerel',
+             'selection': SELECT_MACKEREL, 'selection_check': SELECT_MACKEREL_CHECK,
+             'post_action': None, 'category': 'fishery',
+             'shop': SHOP_FRY_MACKEREL, 'tab': 'seawater', 'yield': 4, 'buy_max': 4},
+            {'cn_name': '金枪鱼', 'name': 'tuna', 'template': TEMPLATE_TUNA, 'var_name': 'tuna',
+             'selection': SELECT_TUNA, 'selection_check': SELECT_TUNA_CHECK,
+             'post_action': None, 'category': 'fishery',
+             'shop': SHOP_FRY_TUNA, 'tab': 'seawater', 'yield': 2, 'buy_max': 4},
+            {'cn_name': '三文鱼', 'name': 'salmon', 'template': TEMPLATE_SALMON, 'var_name': 'salmon',
+             'selection': SELECT_SALMON, 'selection_check': SELECT_SALMON_CHECK,
+             'post_action': None, 'category': 'fishery',
+             'shop': SHOP_FRY_SALMON, 'tab': 'seawater', 'yield': 4, 'buy_max': 4},
+            {'cn_name': '红鲷鱼', 'name': 'red_sea_bream', 'template': TEMPLATE_RED_SEA_BREAM, 'var_name': 'red_sea_bream',
+             'selection': SELECT_RED_SEA_BREAM, 'selection_check': SELECT_RED_SEA_BREAM_CHECK,
+             'post_action': None, 'category': 'fishery',
+             'shop': SHOP_FRY_RED_SEA_BREAM, 'tab': 'seawater', 'yield': 4, 'buy_max': 4},
+            {'cn_name': '黑鲷鱼', 'name': 'black_porgy', 'template': TEMPLATE_BLACK_PORGY, 'var_name': 'black_porgy',
+             'selection': SELECT_BLACK_PORGY, 'selection_check': SELECT_BLACK_PORGY_CHECK,
+             'post_action': None, 'category': 'fishery',
+             'shop': SHOP_FRY_BLACK_PORGY, 'tab': 'seawater', 'yield': 4, 'buy_max': 4},
+            {'cn_name': '黄鳍金枪鱼', 'name': 'yellowfin_tuna', 'template': TEMPLATE_YELLOWFIN_TUNA, 'var_name': 'yellowfin_tuna',
+             'selection': SELECT_YELLOWFIN_TUNA, 'selection_check': SELECT_YELLOWFIN_TUNA_CHECK,
+             'post_action': POST_YELLOWFIN_TUNA, 'category': 'fishery',
+             'shop': SHOP_FRY_YELLOWFIN_TUNA, 'tab': 'seawater', 'yield': 2, 'buy_max': 4},
             {'cn_name': '海参', 'name': 'sea_cucumber', 'template': TEMPLATE_SEA_CUCUMBER, 'var_name': 'sea_cucumber',
              'selection': SELECT_SEA_CUCUMBER, 'selection_check': SELECT_SEA_CUCUMBER_CHECK,
              'post_action': POST_SEA_CUCUMBER, 'category': 'fishery',
@@ -226,6 +288,71 @@ class IslandFishery(Island, WarehouseOCR, LoginHandler):
 
         return products_to_plant, remaining_idle, supply_post_counts
 
+    def _fish_meat_targets(self):
+        return {
+            FRESHWATER_FISH_MEAT: int(getattr(self.config, 'IslandFishery_MinFreshwaterFishMeat', 0) or 0),
+            SALTWATER_FISH_MEAT: int(getattr(self.config, 'IslandFishery_MinSaltwaterFishMeat', 0) or 0),
+        }
+
+    def _run_fish_meat_exchange(self):
+        """
+        鱼肉不足目标时把鱼兑换成鱼肉（目标为 0 时跳过，岛屿生产规划器会按货运缺口与菜品用量写入）；
+        兑换时保留各鱼的养殖底线，避免把菜品要用的鱼换光。
+
+        Returns:
+            dict: {鱼肉ID: 兑换后持有数量}，读取失败为 None。
+
+        Pages:
+            in: 任意页面
+            out: page_island
+        """
+        return self.run_fish_meat_exchange(
+            self._fish_meat_targets(),
+            keep={fish_id: self.fishery_threshold.get(name, 0) for name, fish_id in FISH_MEAT_FISH_IDS.items()},
+        )
+
+    def _best_fish_for_meat(self, meat_id):
+        """每批鱼苗产出鱼肉最多的鱼（每苗产量 × 每条鱼肉），没有则返回 None。"""
+        sources = FISH_MEAT_SOURCES.get(meat_id, {})
+        best = None
+        for item in self.FISHERY_ITEMS:
+            per_fish = sources.get(FISH_MEAT_FISH_IDS.get(item['name']), 0)
+            per_fry = item.get('yield', 1) * per_fish
+            if per_fry > 0 and (best is None or per_fry > best[1]):
+                best = (item, per_fry, per_fish)
+        return best
+
+    def _add_fish_meat_demand(self, owned):
+        """
+        鱼肉兑换后仍不足目标时，按缺口把鱼苗加入养殖需求。
+
+        Args:
+            owned (dict | None): {鱼肉ID: 兑换后持有数量}，读取失败为 None。
+        """
+        owned = owned or {}
+        for meat_id, target in self._fish_meat_targets().items():
+            if target <= 0:
+                continue
+            have = owned.get(meat_id)
+            meat_name = '淡水鱼肉' if meat_id == FRESHWATER_FISH_MEAT else '海水鱼肉'
+            if have is None:
+                logger.info(f'[岛屿-渔场] {meat_name}持有数量未知，不按鱼肉缺口养殖')
+                continue
+            shortfall = target - have
+            if shortfall <= 0:
+                continue
+            best = self._best_fish_for_meat(meat_id)
+            if best is None:
+                continue
+            item, _, per_fish = best
+            yield_amount = item.get('yield', 1)
+            fish_needed = (shortfall + per_fish - 1) // per_fish
+            fry_needed = (fish_needed + yield_amount - 1) // yield_amount
+            logger.info(f'[岛屿-渔场] {meat_name} {have}/{target}，缺{shortfall}，'
+                        f'养殖{self._item_cn(item["name"])}（每条{per_fish}鱼肉，每苗产{yield_amount}），'
+                        f'需{fish_needed}条，加入{fry_needed}个鱼苗')
+            self.to_plant_list.extend([item['name']] * fry_needed)
+
     def _remove_working_fishery_demand(self):
         """从补养殖需求中扣除首轮岗位扫描发现的工作中鱼苗数量。"""
         for post_id, post_info in self.posts.items():
@@ -298,7 +425,7 @@ class IslandFishery(Island, WarehouseOCR, LoginHandler):
             str | None: 正在生产的产品内部名称，未识别到则返回 None。
         """
         for item in self.FISHERY_ITEMS:
-            if self.appear(item['post_action']):
+            if item['post_action'] is not None and self.appear(item['post_action']):
                 return item['name']
         return None
 
@@ -413,15 +540,20 @@ class IslandFishery(Island, WarehouseOCR, LoginHandler):
                 continue
             if self.appear(ISLAND_SELECT_PRODUCT_CHECK, offset=1):
                 if self.select_product(selection, selection_check):
-                    if self.ensure_select_product_material(
-                            item_button=item_config['shop'],
-                            required_quantity=required_quantity,
-                            shop_check=ISLAND_FRY_SHOP_CHECK,
-                            item_name=f"{self._item_cn(product)}鱼苗",
-                            tab_check=tab_check,
-                            tab_button=tab_button,
-                    ):
+                    material = self.ensure_select_product_material(
+                        item_button=item_config['shop'],
+                        required_quantity=required_quantity,
+                        shop_check=ISLAND_FRY_SHOP_CHECK,
+                        item_name=f"{self._item_cn(product)}鱼苗",
+                        tab_check=tab_check,
+                        tab_button=tab_button,
+                    )
+                    if material == MATERIAL_RESTOCKED:
                         continue
+                    if material == MATERIAL_INSUFFICIENT:
+                        logger.warning(f"[岛屿-渔场] {self._item_cn(product)}鱼苗不足且无法补买，跳过本次养殖")
+                        self.back_to_postmanage_from_dispatch()
+                        return False
                     self.device.sleep(0.3)
                     if not self.confirm_post_add_order(f"{product}养殖派遣"):
                         self.back_to_postmanage_from_dispatch()
@@ -565,6 +697,10 @@ class IslandFishery(Island, WarehouseOCR, LoginHandler):
             logger.info("[岛屿-渔场] 首轮渔场岗位检查没有发现可收取鱼获")
 
         self.check_inventory_and_prepare_list()
+        # 先兑换鱼肉再安排养殖：兑换后仍不足目标时，把缺口换算成鱼苗加入养殖需求，
+        # 否则鱼肉目标只会消耗现有的鱼，空闲岗位全给默认产品
+        fish_meat_owned = self._run_fish_meat_exchange()
+        self._add_fish_meat_demand(fish_meat_owned)
         self._remove_working_fishery_demand()
 
         logger.info("[岛屿-渔场] \n当前库存统计:")
@@ -583,22 +719,24 @@ class IslandFishery(Island, WarehouseOCR, LoginHandler):
             products_to_plant, remaining_idle, supply_post_counts = self._build_supply_plant_products(len(idle_posts))
             default_post_counts = {}
 
-            # 继续用剩余空闲岗位满足默认黄鳍金枪鱼岗位数
+            # 继续用剩余空闲岗位满足默认产品岗位数；配置了未知产品时退回黄鳍金枪鱼
+            default_fish = self.default_fish if self.default_fish in self.name_to_config else 'yellowfin_tuna'
             already_planted_default = 0
             for i in range(self.fishery_positions):
                 post_id = f'ISLAND_FISHERY_POST{i + 1}'
-                if self.posts[post_id]['crop'] == 'yellowfin_tuna':
+                if self.posts[post_id]['crop'] == default_fish:
                     already_planted_default += 1
 
-            logger.info(f"[岛屿-渔场] 已有{already_planted_default}个岗位养殖了黄鳍金枪鱼，配置要求{self.plant_yellowfin_tuna}个")
+            logger.info(f"[岛屿-渔场] 已有{already_planted_default}个岗位养殖了默认产品"
+                        f"{self.name_to_config[default_fish]['cn_name']}，配置要求{self.plant_yellowfin_tuna}个")
 
             need_default = max(0, self.plant_yellowfin_tuna - already_planted_default)
 
             if remaining_idle > 0 and need_default > 0:
                 actual_default = min(remaining_idle, need_default)
                 for _ in range(actual_default):
-                    products_to_plant.append('yellowfin_tuna')
-                    default_post_counts['yellowfin_tuna'] = default_post_counts.get('yellowfin_tuna', 0) + 1
+                    products_to_plant.append(default_fish)
+                    default_post_counts[default_fish] = default_post_counts.get(default_fish, 0) + 1
 
             if products_to_plant:
                 logger.info(f"[岛屿-渔场] \n需要养殖的产品: {products_to_plant}")
@@ -633,6 +771,7 @@ class IslandFishery(Island, WarehouseOCR, LoginHandler):
                         logger.info(f"[岛屿-渔场] 养殖渔场岗位{post_info['post_id']}成功: {product_to_plant}")
 
         logger.info("[岛屿-渔场] \n渔场管理完成！")
+
 
         # 设置下次运行时间：合并牧场和渔场的计时器，取最早的时间
         future_finish = []

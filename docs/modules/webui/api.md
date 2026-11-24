@@ -4,17 +4,23 @@ Quick Tunnel 配对新增 `remote.pair.create`、`remote.pair.status`、`remote.
 `remote.revoke`，均沿用认证后的 `/api/v1/ws`，参数契约由生成器维护。
 独立配对凭据支持 `auth.login`；撤销在下一次请求或心跳生效，见 [远程访问](remote-access.md)。
 
-> WebUI 的后端服务：一个 Starlette ASGI 应用把 React 静态资源、同源 WebSocket 业务通道与 MCP SSE 子应用组装进同一进程；业务数据全部经 v1 信封走单一 WebSocket，HTTP 只保留静态资源、健康检查与一份自包含报告页。
+> WebUI 的后端服务：Starlette 在同一进程提供 React 静态资源、WebSocket 业务接口和 MCP SSE 子应用。
 
 ## 1. 模块概述
 
 `statistics.resourceFlows` 是资源管理的只读查询方法，参数模型为 `ResourceFlowsParams`，`resource_service.py` 核验实例、日期与分页后委托本地资源账本聚合，并补充可靠仪表盘及仓库库存。它不访问设备或启动游戏；石油控制设置继续通过原有配置 API 读写。数据与导出快照语义见 [资源管理](resource-management.md)。
 
-module/api 是 React WebUI 的全部后端。浏览器加载 `http://{host}:{port}` 后，页面资源由静态文件服务提供，而之后的一切业务——读配置、改配置、启动调度器、看日志、看截图、读统计、管理更新——都通过同一条 `/api/v1/ws` WebSocket 连接完成。这个「业务全走 WS」的决策是模块的设计核心：
+浏览器使用两个 WebSocket 连接，两者都转发到 `/api/v1/ws`。反向代理须保留查询参数、Host、Origin，并转发文本和二进制消息。两个连接分别验证访问凭据并维护独立的请求队列、心跳和重连。
 
-- **单一通道**：认证、限流、背压、请求去重集中在一个会话对象里实现，不需要每个 HTTP 端点重复一套防护；服务器推送事件（实例状态、日志、截图帧）与请求响应复用同一条连接，避免 HTTP 轮询。
-- **代理友好**：反向代理只需要正确转发一条 WebSocket Upgrade 路径，并保留外部 Host/Origin 即可；不需要为几十个 REST 端点配置路由。
-- **安全边界清晰**：WebSocket 不受浏览器 CORS 保护，因此在升级前必须做 Origin/Host 校验；认证、限流都在连接内完成，凭据只出现在消息体中，不进 URL 与日志。
+| 连接 | 用途 |
+| --- | --- |
+| `?channel=control` | 调度启停、配置保存、更新等操作，实例和总览状态，以及统计数据变化通知 |
+| `?channel=data` | 统计报表、资源流水、配置架构与快照、舰船目录、日志和截图。路由方法由生成的 API 契约标记 |
+| 无 `channel` 参数 | 旧客户端使用的单连接协议 |
+
+显式通道在 `session` 事件中回显 `channel`。认证和心跳在两条连接各自完成，数据连接重连后重订阅日志和截图。操作和数据各用独立的业务并发额度，数据通道拒绝写操作。
+
+显式通道使用 UTF-8 JSON。消息不超过 64 KiB 时发送文本，超过时按字节切成独立的二进制消息，每条最多 64 KiB。二进制消息的首字节 `0` 表示还有后续，`1` 表示末片。每个方向在同一连接中顺序发送整条消息的所有分片，接收方拼接后再解析 JSON。请求总量限制仍是普通请求 1 MiB、舰船导入和识别请求 8 MiB。显式通道的响应最多 64 MiB。分片降低单条 WebSocket 消息的大小，报表仍按原范围返回完整数据。
 
 模块本身刻意做成**薄适配层**：它不做游戏业务，只做「协议收发 + 参数校验 + 编排」。真正的业务要么委托给 `module/runtime/`（进程管理、更新器、部署设置），要么委托给 `module/config/transaction` 的跨进程事务与 `module/statistics/` 的统计数据源。这使 API 层可以在测试中用临时配置目录 + 关闭真实进程生命周期的方式完整运行（`create_app` 的测试参数），而不接触任何设备。
 
@@ -65,6 +71,8 @@ module/api/
 
 仓库报告使用 `statistics.report(category='storage', days=7)` 只读查询最近完整快照及时间窗口内成功扫描的历史序列。序列的可选 `icon` 在逐点与共用时间轴两种格式中保留，物品图标由 `/storage-items/` 静态挂载提供。主动扫描沿用 `tasks.run(task='StorageStatistics')` 与实例运行互斥；页面刷新不启动扫描。
 
+统计报表与 `statistics.resourceFlows` 的标签、表头、备注保持中文（前端按中文名查图标、导出与筛选）。两者附带 `glossary`（`{中文名: {语言: 名称}}`，只含本次出现的物品名与任务名，来源为物品名称表、仓库目录与配置页 i18n）；固定文案由前端 `components/statisticsText.ts` 在显示前翻译，新增后端文案时需同步补齐该字典的英、日、繁三列。
+
 其他分类报表在同一请求内共用一次受保护数据校验及协调锁，避免每个指标扫描全部历史。`CategorySection` 仅按 `statistics` 事件更新，同一分类最多保留一个正在执行的请求；期间收到的多次通知合并为一次后续刷新。运行概览事件不触发统计查询，SQLite WAL 的修改也纳入更新指纹；切换实例或参数后忽略旧响应。
 
 ## 4. 核心入口
@@ -89,8 +97,8 @@ module/api/
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `password` | str | 访问密码；为空表示免密（本机/回环部署） |
-| `connections` | int | 当前 WS 连接数，上限 32，超出以 1013 拒绝 |
-| `workers` | `asyncio.Semaphore(8)` | 全局并发业务线程上限，dispatch 与订阅采样共享 |
+| `connections` | int | 总连接上限 32，数据连接最多 16 条，超出以 1013 拒绝 |
+| `workers` / `data_workers` | asyncio.Semaphore | 操作及旧协议共享 8 个并发额度，数据通道独占 4 个额度 |
 | `failures` | OrderedDict | 按来源 IP 的登录失败退避表，上限 1024 条，超限淘汰最旧 |
 
 ### Session（socket.py）
@@ -427,10 +435,17 @@ ws.send_json({'v':1,'type':'request','id':'2','method':'events.subscribe',
 - [配置系统](../config.md) — 被校验与读写的数据来源（argument YAML、i18n、事务）
 - [外部桥接与开发工具](../infra/submodule-tools.md) — `dev_tools/export_api_schema` 所在的开发工具层
 
-### 茗交所实时订阅
+### 茗交所股票实例接入
 
-`events.subscribe` 接受实例级 `stock` 主题。`Session.stock_producer()` 订阅 `StockExchangeService` 的共享远端 SSE，回调用 `loop.call_soon_threadsafe()` 唤醒独立生产者，发送 `{instance,revision,serverTime,online}`；不占用 RPC 工作槽，也不回传凭据。普通主题仍遵循原采样机制。`stock.request` 与 `stock.status` 不计入通用请求频率限制；股票公开数据和本人账户/完整委托/自选接口仍由代理白名单与实例永久绑定保护。
+`stock.status` / `stock.register` 仅处理独立股票登记及私密绑定状态。旧交易代理 `stock.request` 已移除，交易所自行管理交易账号和会话；Google reCAPTCHA 已移除。默认地址为 `https://stock.azurpilot.com`，v2 请求由 Python 签名。
 
-游戏历史后台每 250 毫秒检查文件修改状态，新记录立即转发；待传月份完整签名并连续补传，无 15 秒节流、1024 点或 3 秒配额。断网时指数退避，日志、身份、哈希链及跨实例隔离语义保留。同步完整性只涵盖已采集、保存且认证通过的记录。
+后台每 2 秒检查新记录，普通上传只发送未确认的 `{t:毫秒,p:整数行动力}` 增量；历史缺失时按月补足，30 分钟校对月份摘要。实例私钥、原始游戏资源和交易会话不提供给浏览器。`stock` WebSocket 主题保留用于本地状态通知，已移除远端行情 SSE；页面可见时每 15 秒检查绑定状态。
 
-玩家数据校验仅阻断交易请求与同步，不阻断配置管理、实例创建/复制/导入/删除或普通调度资源事务。`stock.rebuild` 默认预览 `{instance,scope,affectedInstances,rebuilt:false}`；确认实际范围后用 `confirm=true` 和同一 `scope` 重建。单实例身份和历史错误只重建当前账户，共享密钥、登记或绑定损坏时范围为所有本地账户；范围变化返回 `STOCK_REBUILD_SCOPE_CHANGED`，不得自动扩大。先备份原件，再清理本地交易身份、绑定、会话与历史，保留配置及普通运行数据。重建不释放或转移远端永久绑定，新身份重新开户须使用新用户名。入参与结果见 [前端 API](../../../frontend/API.md#原生证券交易终端)。
+股票身份及历史错误不阻断配置管理、普通采集或调度。`stock.rebuild` 保留范围预览和显式确认 API，先备份再重建股票身份，不改变远端交易账号。完整协议与持久化说明见 [前端 API](../../../frontend/API.md#股票实例接入-v2)。
+
+
+## 船坞共享扫描与数据分析
+
+`dock.report` 只读返回实例共享快照、来源、版本、时间、待核对数和扫描配置；`scan_range` 是已保存快照的实际覆盖范围，`min_level/max_level` 是下一次扫描配置。`dock.configure` 严格校验 `1 ≤ min_level ≤ max_level ≤ 125` 后仅保存配置，不操作设备。`tasks.run(DockScan)` 才显式启动共享扫描。
+
+`dock.report` 返回已确认的逐卡舰船、待确认差异和最近读取摘要。`dock.patch` 按副本 ID 新增、修改或删除舰船，`dock.stageImport` 暂存解析后的文件或截图记录，`dock.review` 校验正式数据及候选双版本后逐项确认或忽略。扫描与 `dock.importLegacy` 只生成候选；旧 JSON 转换必须显式发起，只读取当前实例本地文件，保留原文件。`fleetTech.report/patch` 读取或独立编辑累计科技和阵营等级，`fleetTech.mergeShips` 显式合并当前舰船的正向里程碑。`mind.plan` 按已确认副本和实际等级只读计算，`mind.import/recognize` 只解析上传内容；公共资料由 `mind.catalog`、`fleetTech.catalog` 提供。当前舰船不保存额外经验或旧计费排除标记。见 [舰船数据](fleet-analysis.md)。

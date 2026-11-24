@@ -45,6 +45,9 @@ class LogRes:
         self.__dict__['config'] = config
 
     def __setattr__(self, key, value):
+        self._set_value(key, value)
+
+    def _set_value(self, key, value):
         """设置资源属性值，并自动同步更新 Dashboard 及历史快照。
 
         Args:
@@ -52,8 +55,7 @@ class LogRes:
             value (int | dict): 资源数值，或包含 Value/Total/Limit 的字典。
         """
         if key in self.groups:
-            if self.__dict__.get('_observation_enabled', True):
-                self._observe(key, value)
+            observation = self._observe(key, value) if self.__dict__.get('_observation_enabled', True) else None
             _key_group = f'Dashboard.{key}'
             _mod = False
             original = deep_get(self.config.data, keys=_key_group)
@@ -74,8 +76,8 @@ class LogRes:
                             )
                         except Exception:
                             logger.exception('[日志资源] 保存金币快照失败')
-                    # 记录全量资源快照
-                    self._record_all_resource_snapshot({key: value})
+                    if observation is not False:
+                        self._record_all_resource_snapshot({key: value})
             elif isinstance(value, dict):
                 _mod = False
                 for value_name, _value in value.items():
@@ -108,24 +110,27 @@ class LogRes:
                             )
                         except Exception:
                             logger.exception('保存行动力快照失败')
-                    # 记录全量资源快照
-                    value_to_record = value.get('Value') if isinstance(value, dict) else None
-                    if value_to_record is not None:
-                        self._record_all_resource_snapshot({key: value_to_record})
-                    else:
-                        self._record_all_resource_snapshot()
+                    if observation is not False:
+                        value_to_record = value.get('Value')
+                        total_to_record = value.get('Total') if key == 'ActionPoint' else None
+                        if value_to_record is not None:
+                            self._record_all_resource_snapshot({key: value_to_record}, action_point_total=total_to_record)
+                        else:
+                            self._record_all_resource_snapshot(action_point_total=total_to_record)
+            return observation is True
         else:
             logger.info('[日志资源] 仪表盘中无此资源')
             super().__setattr__(name=key, value=value)
+            return False
 
     def record(self, name, value, *, observed=True, source=None, defer_history=False, observed_at=None):
-        """缓存回退与失败读数可以保留旧记录，但不能更新成功观察时间。"""
+        """更新仪表盘，并返回是否成功写入调度观测。"""
         self.__dict__['_observation_enabled'] = observed
         self.__dict__['_observation_source'] = source
         self.__dict__['_defer_history'] = defer_history
         self.__dict__['_recorded_at'] = observed_at or datetime.now()
         try:
-            setattr(self, name, value)
+            return self._set_value(name, value)
         finally:
             self.__dict__.pop('_observation_enabled', None)
             self.__dict__.pop('_observation_source', None)
@@ -133,6 +138,7 @@ class LogRes:
             self.__dict__.pop('_recorded_at', None)
 
     def _observe(self, name, value):
+        """返回观测写入结果，未尝试写入时返回 None。"""
         from pathlib import Path
         from module.config.utils import filepath_config
         instance = getattr(self.config, 'config_name', None)
@@ -146,52 +152,49 @@ class LogRes:
         task = getattr(getattr(self.config, 'task', None), 'command', None)
         source = self.__dict__.get('_observation_source') or task or 'task_observation'
         stamp = self.__dict__.get('_recorded_at') or now()
-        ProgramStore(Path(filepath_config(instance)).parent).observe(instance, name, value, stamp.isoformat(sep=' '), source)
-        from module.statistics.resource_flow import observe
-        observe(self.config, name, current, source, observed_at=stamp)
+        store = ProgramStore(Path(filepath_config(instance)).parent)
+        if not store.observe_async(instance, name, value, stamp.isoformat(sep=' '), source):
+            # 账本和资源快照共用总库，排队失败时跳过本次写入。
+            return False
+        from module.statistics.resource_flow import observe_async
+        observe_async(self.config, name, current, source, observed_at=stamp)
+        return True
 
-    def _record_all_resource_snapshot(self, overrides=None):
-        """读取当前所有 Dashboard 资源值并记录快照。
+    def _record_all_resource_snapshot(self, overrides=None, *, action_point_total=None):
+        """记录本次读到的资源，其余资源沿用数据库里最近一行快照。
+
+        不从当前配置对象补全其他资源：战役等模块持有配置副本，副本里的 Dashboard 值可能已过期，
+        用它补全会写入一行旧石油、旧物资，使趋势图出现单点尖刺；从未读取的资源也会被记成 0。
 
         Args:
-            overrides (dict, optional): 需要覆盖的资源键值对。
+            overrides (dict, optional): 本次读到的资源键值对。
+            action_point_total (int, optional): 本次完整面板读取的含箱总行动力。
         """
         try:
-            from module.statistics.resource_stats import async_record_resource_snapshot, record_resource_snapshot
+            from module.statistics.resource_stats import async_record_resource_snapshot, queue_resource_snapshot
             instance_name = getattr(self.config, 'config_name', 'default')
-            overrides = overrides or {}
             resources = {}
-            for group_name in self.groups:
-                if group_name in overrides:
-                    value = overrides[group_name]
-                elif f'Dashboard.{group_name}.Value' in self.config.modified:
-                    value = self.config.modified[f'Dashboard.{group_name}.Value']
-                else:
-                    group_data = deep_get(self.config.data, f'Dashboard.{group_name}')
-                    if not isinstance(group_data, dict):
-                        continue
-                    value = group_data.get('Value')
-                if value is not None:
+            for group_name, value in (overrides or {}).items():
+                if group_name in self.groups and value is not None:
                     try:
                         resources[group_name] = int(value)
                     except (TypeError, ValueError):
                         pass
-                if group_name == 'ActionPoint':
-                    total_key = 'Dashboard.ActionPoint.Total'
-                    if total_key in self.config.modified:
-                        total = self.config.modified[total_key]
-                    else:
-                        group_data = deep_get(self.config.data, 'Dashboard.ActionPoint')
-                        total = group_data.get('Total') if isinstance(group_data, dict) else None
-                    if total is not None:
-                        try:
-                            resources['ActionPointTotal'] = int(total)
-                        except (TypeError, ValueError):
-                            pass
+            # 总值必须来自本次读取，旧配置副本里的箱子库存不能覆盖数据库的新值。
+            if action_point_total is not None:
+                try:
+                    resources['ActionPointTotal'] = int(action_point_total)
+                except (TypeError, ValueError):
+                    pass
+            if not resources:
+                # 只改了上限等附属字段时没有新的资源读数，不必重复写一行。
+                return
             if self.__dict__.get('_defer_history', False):
-                async_record_resource_snapshot(instance_name, resources, observed_at=self.__dict__.get('_recorded_at'))
+                async_record_resource_snapshot(instance_name, resources, observed_at=self.__dict__.get('_recorded_at'),
+                                               carry_forward=True)
             else:
-                record_resource_snapshot(instance_name, resources)
+                queue_resource_snapshot(instance_name, resources,
+                                        observed_at=self.__dict__.get('_recorded_at'), carry_forward=True)
         except Exception:
             logger.exception('[日志资源] 记录资源快照失败')
 

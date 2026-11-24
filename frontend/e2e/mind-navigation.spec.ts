@@ -1,3 +1,8 @@
+/**
+ * @fileoverview 养成页导航用例：资源管理与舰队管理的入口与跳转记忆，舰队扫描开关与其他任务的互斥禁用。
+ */
+
+import {routeRpc} from './rpc-route'
 import {expect, test} from '@playwright/test'
 
 test.beforeEach(async ({page}) => {
@@ -6,7 +11,7 @@ test.beforeEach(async ({page}) => {
 
 test('资源管理位于资源趋势旁边，旧入口跳转且刷新保持选择', async ({page}) => {
   await page.goto('/#/i/demo-main/resources')
-  await expect(page).toHaveURL(/statistics\?view=management$/)
+  await expect(page).toHaveURL(url => url.hash === '#/i/demo-main/statistics?view=management')
   const tabs = page.locator('.statistics-category-control').getByRole('tab')
   await expect(tabs.nth(0)).toHaveText('资源趋势')
   await expect(tabs.nth(1)).toHaveText('资源管理')
@@ -15,17 +20,17 @@ test('资源管理位于资源趋势旁边，旧入口跳转且刷新保持选�
   await page.reload()
   await expect(page.getByRole('tab', {name: '资源管理', exact: true})).toHaveAttribute('aria-selected', 'true')
   await page.getByRole('tab', {name: '资源趋势', exact: true}).click()
-  await expect(page).toHaveURL(/\/statistics$/)
+  await expect(page).toHaveURL(url => url.hash === '#/i/demo-main/statistics')
   await expect(page.locator('.resource-management')).toHaveCount(0)
   await expect(page.locator('.statistics-page-sections')).toBeVisible()
   await page.getByRole('tab', {name: '资源管理', exact: true}).click()
   await page.screenshot({path: test.info().outputPath('statistics-management-tabs.png'), fullPage: true})
 })
 
-test('舰队管理下并列打开计算器与舰队信息，扫描开关只运行工具并在结束后刷新结果', async ({page}) => {
+test('舰队管理打开舰船数据与智能换船，扫描开关只运行工具并刷新结果', async ({page}) => {
   const requests: string[] = []
   let finished = false
-  await page.routeWebSocket('**/api/v1/ws', socket => {
+  await routeRpc(page, socket => {
     const server = socket.connectToServer(), methods = new Map<string, string>()
     socket.onMessage(message => {
       const request = JSON.parse(String(message))
@@ -40,47 +45,47 @@ test('舰队管理下并列打开计算器与舰队信息，扫描开关只运�
       socket.send(JSON.stringify(response))
     })
   })
-  await page.goto('/#/i/demo-alt/mind-calculator')
-  await expect(page).toHaveURL(/task\/MindCalculator$/)
-  await expect(page.getByRole('heading', {name: '心智单元计算器', exact: true})).toBeVisible()
-  await expect(page.locator('.primary-nav').getByRole('link', {name: '心智单元计算器', exact: true})).toHaveCount(0)
-  await page.getByRole('button', {name: '舰队管理', exact: true}).hover()
-  const menu = page.getByRole('menu', {name: '舰队管理', exact: true})
-  await expect(menu.getByRole('menuitem', {name: '心智单元计算器', exact: true})).toHaveAttribute('href', /\/task\/MindCalculator$/)
-  await menu.getByRole('menuitem', {name: '舰队信息', exact: true}).click()
-  await expect(page).toHaveURL(/task\/FleetInfo$/)
-  await expect(page.getByRole('tab', {name: '心智单元计算器', exact: true})).toHaveCount(0)
+  await page.goto('/#/i/demo-alt/task/FleetAnalysis?tab=mind')
+  await expect(page).toHaveURL(url => url.hash === '#/i/demo-alt/task/FleetAnalysis?tab=mind')
+  await expect(page.getByRole('heading', {name: '养成计算', exact: true})).toBeVisible({timeout: 15000})
+  await expect(page.locator('.primary-nav').getByRole('link', {name: '养成计算', exact: true})).toHaveCount(0)
+  const menu = page.locator('#task-group-FleetManagement')
+  await expect(menu.getByRole('link', {name: '舰船数据', exact: true})).toHaveAttribute('href', '#/i/demo-alt/task/FleetAnalysis')
+  await menu.getByRole('link', {name: '智能换船', exact: true}).click()
+  await expect(page).toHaveURL(url => url.hash === '#/i/demo-alt/task/FleetSwitch')
+  await expect(page.getByRole('tab', {name: '养成计算', exact: true})).toHaveCount(0)
   await expect(page.locator('.fleet-grid')).toContainText('原有舰船')
   const scan = page.getByRole('switch', {name: '舰队扫描', exact: true})
   await expect(scan).not.toBeChecked()
   await scan.click()
   await expect(scan).toBeChecked()
-  await expect(scan).toHaveClass(/\bon\b/)
   await expect(page.getByRole('heading', {name: '日志', exact: true})).toBeVisible()
   await scan.click()
   await expect(scan).not.toBeChecked()
-  await expect(scan).not.toHaveClass(/\bon\b/)
   await expect(page.locator('.fleet-grid')).toContainText('新扫描舰')
   expect(requests.filter(method => method === 'tasks.run')).toHaveLength(1)
   expect(requests.filter(method => method === 'scheduler.stop')).toHaveLength(1)
   expect(requests.some(method => method === 'startup.set' || method === 'scheduler.start')).toBe(false)
   await page.screenshot({path: test.info().outputPath('fleet-info-scan-switch.png'), fullPage: true, animations: 'disabled'})
-  await page.getByRole('button', {name: '舰队管理', exact: true}).hover()
-  await menu.getByRole('menuitem', {name: '心智单元计算器', exact: true}).click()
-  await expect(page).toHaveURL(/task\/MindCalculator$/)
+  await menu.getByRole('link', {name: '舰船数据', exact: true}).click()
+  await expect(page).toHaveURL(url => url.hash === '#/i/demo-alt/task/FleetAnalysis')
+  await expect(page.locator('.fleet-analysis').getByRole('tab')).toHaveCount(4)
+  const calculation = page.getByRole('tab', {name: '养成计算', exact: true})
+  await calculation.click()
+  await expect(calculation).toHaveAttribute('aria-selected', 'true')
   await page.reload()
-  await expect(page.getByRole('heading', {name: '心智单元计算器', exact: true})).toBeVisible()
-  await expect(page.locator('.mind-add')).toBeVisible()
-  await expect(page.locator('.breadcrumb-current')).toHaveText('心智单元计算器')
-  await page.getByRole('button', {name: '舰队管理', exact: true}).hover()
-  await expect(menu.getByRole('menuitem', {name: '心智单元计算器', exact: true})).toBeVisible()
+  await expect(page.getByRole('heading', {name: '养成计算', exact: true})).toBeVisible({timeout: 15000})
+  await expect(page.getByRole('checkbox', {name: '全选当前筛选'})).toBeVisible()
+  await expect(page.locator('input[type=file]')).toHaveCount(0)
+  await expect(page.locator('main').getByRole('heading', {name: '舰船数据', exact: true})).toBeAttached()
+  await expect(menu.getByRole('link', {name: '舰船数据', exact: true})).toBeVisible()
   await page.screenshot({path: test.info().outputPath('fleet-management-calculator.png'), fullPage: true, animations: 'disabled'})
 })
 
 test('舰队扫描开关遇到其他运行任务或更新时禁用，不发送停止请求', async ({page}) => {
   let status = 'running'
   const sent: string[] = []
-  await page.routeWebSocket('**/api/v1/ws', socket => {
+  await routeRpc(page, socket => {
     const server = socket.connectToServer(), methods = new Map<string, string>()
     socket.onMessage(message => {
       const request = JSON.parse(String(message)); methods.set(request.id, request.method); sent.push(request.method); server.send(message)

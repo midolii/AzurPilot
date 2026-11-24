@@ -13,12 +13,15 @@ NOW = datetime(2026, 9, 20, 12)
 
 
 class FisheryUI:
-    def __init__(self, demand=None, fry_stock=None, positions=3, default_posts=0, working=None):
+    def __init__(self, demand=None, fry_stock=None, positions=3, default_posts=0, working=None,
+                 default_fish='yellowfin_tuna'):
         config = SimpleNamespace(
             IslandFishery_Positions=positions, IslandFishery_PlantYellowfinTuna=default_posts,
+            IslandFishery_DefaultFish=default_fish,
             IslandFishery_RancherFilter='WorkerJuu', task_delay=Mock(),
         )
-        for name in ('Bass', 'YellowfinTuna', 'Shell', 'Shrimp', 'Crab', 'Crayfish', 'Squid', 'SeaCucumber'):
+        for name in ('Bass', 'YellowfinTuna', 'Shell', 'Shrimp', 'Crab', 'Crayfish', 'Squid', 'SeaCucumber',
+                     'KoiCarp', 'Mackerel', 'Catfish', 'CommonCarp', 'Tuna', 'Salmon', 'RedSeaBream', 'BlackPorgy'):
             setattr(config, 'IslandFishery_Min' + name, 0)
 
         def init_island(fishery, config):
@@ -127,6 +130,40 @@ class IslandFisheryQuantityTests(unittest.TestCase):
                     self.assertEqual(sum(quantity for _, quantity in ui.buys), max(0, capacity - stock))
                     self.assertEqual(ui.fishery.to_plant_list, [])
 
+    def meat_ui(self, owned, working=None, saltwater=0):
+        ui = FisheryUI(positions=2, default_posts=2, working=working)
+        ui.fishery.config.IslandFishery_MinFreshwaterFishMeat = 100
+        ui.fishery.config.IslandFishery_MinSaltwaterFishMeat = saltwater
+        ui.fishery.run_fish_meat_exchange = Mock(return_value=owned)
+        return ui
+
+    def test_fish_meat_shortfall_farms_best_freshwater_fish_before_default(self):
+        # 39/100 freshwater meat: 61 short, Sea Bass gives 3 meat per fish and 6 fish per fry
+        # -> 21 fish -> 4 fry, ahead of the default Yellowfin Tuna
+        ui = self.meat_ui({2521: 39})
+        ui.run()
+        ui.fishery.run_fish_meat_exchange.assert_called_once()
+        self.assertEqual(ui.orders, [('bass', 4), ('yellowfin_tuna', 5)])
+
+    def test_fish_meat_shortfall_counts_fish_already_farming(self):
+        # a post already farming 4 Sea Bass fry covers the shortfall
+        ui = self.meat_ui({2521: 39}, working={0: ('bass', 4)})
+        ui.run()
+        self.assertEqual(ui.orders, [('yellowfin_tuna', 5)])
+
+    def test_fish_meat_target_met_or_unknown_adds_no_fish(self):
+        for owned in ({2521: 100}, {2521: None}, {}):
+            with self.subTest(owned=owned):
+                ui = self.meat_ui(owned)
+                ui.run()
+                self.assertEqual(ui.orders, [('yellowfin_tuna', 5), ('yellowfin_tuna', 5)])
+
+    def test_saltwater_fish_meat_shortfall_farms_yellowfin_tuna(self):
+        # Yellowfin Tuna: 18 meat per fish, 2 fish per fry -> 50 short = 3 fish = 2 fry
+        ui = self.meat_ui({2521: 100, 2522: 0}, saltwater=50)
+        ui.run()
+        self.assertEqual(ui.orders, [('yellowfin_tuna', 2), ('yellowfin_tuna', 5)])
+
     def test_multiple_posts_target_exact_remaining_demand(self):
         for demand, quantities in ((1, [1]), (6, [5, 1]), (10, [5, 5]), (11, [5, 5, 1]),
                                    (16, [5, 5, 5])):
@@ -139,13 +176,24 @@ class IslandFisheryQuantityTests(unittest.TestCase):
     def test_round_robin_product_priority_is_preserved(self):
         ui = FisheryUI({'bass': 6, 'shrimp': 9})
         ui.run()
-        self.assertEqual(ui.orders, [('bass', 5), ('shrimp', 8), ('bass', 1)])
-        self.assertEqual(ui.fishery.to_plant_list, ['shrimp'])
+        self.assertEqual(ui.orders, [('shrimp', 8), ('bass', 5), ('shrimp', 1)])
+        self.assertEqual(ui.fishery.to_plant_list, ['bass'])
 
     def test_default_posts_remain_full_after_small_supply_order(self):
         ui = FisheryUI({'yellowfin_tuna': 1}, default_posts=2)
         ui.run()
         self.assertEqual(ui.orders, [('yellowfin_tuna', 1), ('yellowfin_tuna', 5), ('yellowfin_tuna', 5)])
+
+    def test_default_posts_use_configured_default_fish(self):
+        # 默认产品改为小河虾：空余岗位养小河虾，不再养未解锁的黄鳍金枪鱼
+        ui = FisheryUI(default_posts=2, positions=2, default_fish='shrimp')
+        ui.run()
+        self.assertEqual([product for product, _ in ui.orders], ['shrimp', 'shrimp'])
+
+    def test_unknown_default_fish_falls_back_to_yellowfin_tuna(self):
+        ui = FisheryUI(default_posts=1, positions=1, default_fish='not_a_fish')
+        ui.run()
+        self.assertEqual([product for product, _ in ui.orders], ['yellowfin_tuna'])
 
     def test_working_fry_reduce_demand_and_count_toward_default_posts(self):
         ui = FisheryUI({'yellowfin_tuna': 6}, default_posts=1,

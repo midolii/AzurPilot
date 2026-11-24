@@ -11,7 +11,8 @@
 | [overview/directory-map.md](overview/directory-map.md) | 目录速查表与「任务方法 → 模块」映射规则 |
 | [overview/conventions.md](overview/conventions.md) | 编码规范与横切设计模式 |
 | [entry/alas.md](entry/alas.md) | 调度器：任务循环、错误恢复、任务派发 |
-| [entry/gui.md](entry/gui.md) | WebUI 启动器 |
+| [entry/gui.md](entry/gui.md) | 启动器：WebUI 与 `--tui` 终端界面 |
+| [entry/tui.md](entry/tui.md) | 终端界面（`gui.py --tui`）：布局、快捷键、异步刷新与配置编辑 |
 | [entry/mcp-server.md](entry/mcp-server.md) | 独立 MCP SSE 服务器 |
 | [config.md](config.md) | 配置系统：定义、生成、事务与热重载 |
 
@@ -31,7 +32,7 @@
 | [infra/notify-llm-logger.md](infra/notify-llm-logger.md) | 通知推送、LLM 错误分析、日志 |
 | [infra/log-design-language.md](infra/log-design-language.md) | 日志设计语言规范（LDL）：数据模型、全项目语义词典与 WebUI 解析渲染标准 |
 | [infra/submodule-tools.md](infra/submodule-tools.md) | 外部桥接（MAA/FGO）与 dev_tools 工具集 |
-| [infra/deploy.md](infra/deploy.md) | 部署与启动链路：安装器、启动脚本、Docker、依赖自举 |
+| [infra/deploy.md](infra/deploy.md) | 部署与启动链路：安装器、启动脚本、依赖自举 |
 | [infra/testing.md](infra/testing.md) | 测试体系：Python 单测、前端单测与两套 e2e 的边界 |
 
 ### 战斗与地图
@@ -73,6 +74,7 @@
 | [webui/runtime.md](webui/runtime.md) | 运行时服务与进程管理 |
 | [webui/frontend.md](webui/frontend.md) | 前端（React + TypeScript + Vite） |
 | [webui/resource-management.md](webui/resource-management.md) | 资源管理：任务来源、用途、库存对账、桑基图与石油控制 |
+| [webui/fleet-analysis.md](webui/fleet-analysis.md) | 船坞共享扫描底账、心智与科技分析及人工数据隔离 |
 | [webui/mind-calculator.md](webui/mind-calculator.md) | 心智单元计算器：船坞扫描、人工核对、费用计算及文件互通 |
 | [webui/frontend-state.md](webui/frontend-state.md) | 前端状态机制：保存队列、草稿恢复与连接状态 |
 | [webui/accounts.md](webui/accounts.md) | 实例账号管理：保险库加密、TPM/DPAPI 密钥与应用私有目录一致性 |

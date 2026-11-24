@@ -1,234 +1,417 @@
-import {expect, test as base, type Page} from '@playwright/test'
+/**
+ * @fileoverview 舰队科技页用例：Tempesta 舰船前后排约束、里程碑依赖预览与手动记录显式合并的留存行为。
+ */
 
-const test = base.extend<{techInstances: {main: string; alt: string}}>({
-  techInstances: async ({page}, use, info) => {
-    // 每例使用新实例，累计科技历史不会受其他心智用例的保存行为影响。
-    const suffix = `${info.testId.replace(/[^a-z0-9-]/gi, '').slice(-12)}-${info.retry}`
-    const names = {main: `tech-main-${suffix}`, alt: `tech-alt-${suffix}`}
+import {expect as baseExpect, test} from '@playwright/test'
+import {rpc} from './fleet-helpers'
+import {routeRpc} from './rpc-route'
+
+const expect = baseExpect.configure({timeout: 15000})
+test.setTimeout(60000)
+test.use({launchOptions: {ignoreDefaultArgs: ['--hide-scrollbars']}})
+
+test.beforeEach(async ({page}, info) => {
+  await page.addInitScript(({language, theme}) => {
+    localStorage.setItem('azurpilot.theme', theme)
+    localStorage.setItem('azurpilot.language', language)
+  }, {language: info.title.endsWith('(en-US)') ? 'en-US' : 'zh-CN', theme: info.title.includes('dark theme') ? 'modern-dark' : 'modern-light'})
+})
+
+for (const {language, width} of [{language: 'zh-CN', width: 1280}, {language: 'en-US', width: 1440}]) {
+  test(`technology columns fit available width before enabling horizontal scroll (${language})`, async ({page}, info) => {
+    await page.setViewportSize({width, height: 750})
+    const instance = `tech-fit-${info.testId.replace(/[^a-z0-9]/gi, '').slice(-12)}-${info.retry}`
     await page.goto('/')
-    for (const name of Object.values(names)) await rpc(page, 'instances.create', {name})
+    await rpc(page, 'instances.create', {name: instance})
     await page.goto('about:blank')
-    await use(names)
-  },
-})
+    await page.goto(`/#/i/${instance}/task/FleetAnalysis?tab=technology`)
 
-async function rpc(page: Page, method: string, params: Record<string, unknown>) {
-  return page.evaluate(({method, params}) => new Promise<any>((resolve, reject) => {
-    const socket = new WebSocket(`ws://${location.host}/api/v1/ws`)
-    const timer = setTimeout(() => {socket.close(); reject(new Error('模拟接口超时'))}, 20000)
-    socket.onopen = () => socket.send(JSON.stringify({v: 1, type: 'request', id: 'fleet-test', method, params}))
-    socket.onmessage = event => {const value = JSON.parse(String(event.data)); if (value.id === 'fleet-test') {clearTimeout(timer); socket.close(); value.ok ? resolve(value.result) : reject(new Error(value.error.message))}}
-    socket.onerror = () => {clearTimeout(timer); reject(new Error('模拟连接失败'))}
-  }), {method, params})
-}
+    const surface = page.locator('.ft-technology-table')
+    const region = surface.getByRole('region')
+    const control = surface.locator('[data-slot=table-scroll-control]')
+    const lastHeader = region.locator('thead tr:first-child th').last()
+    const overflow = () => region.evaluate(element => element.scrollWidth - element.clientWidth)
+    await expect(region.locator('tbody tr').first()).toBeVisible()
+    await expect(page.locator('html')).toHaveAttribute('lang', language)
+    await expect.poll(overflow).toBe(0)
+    await expect(control).toHaveCount(0)
+    await lastHeader.scrollIntoViewIfNeeded()
+    await expect(lastHeader).toBeInViewport()
+    if (language === 'zh-CN') {
+      for (const label of ['编号', '舰种', '合计']) {
+        const text = region.getByRole('button', {name: label, exact: true}).locator('span').first()
+        await expect(text).toHaveCSS('white-space', 'nowrap')
+      }
+    }
 
-async function choose(page: Page, label: string, option: string) {
-  await page.getByRole('combobox', {name: label, exact: true}).click()
-  await page.getByRole('option', {name: option, exact: true}).click()
-}
-
-test.beforeEach(async ({page}) => {
-  await page.addInitScript(() => {localStorage.setItem('azurpilot.theme', 'light'); localStorage.setItem('azurpilot.language', 'zh-CN')})
-})
-
-test('完整科技目录、扫描历史、人工校正及恢复自动记录', async ({page, techInstances}) => {
-  const instance = techInstances.alt
-  await page.goto(`/#/i/${instance}/task/FleetTechnology`)
-  await expect(page.getByRole('heading', {name: '舰队科技列表', exact: true})).toBeVisible()
-  await expect(page.getByLabel('最低等级', {exact: true})).toHaveValue('95')
-  await expect(page.getByLabel('最高等级', {exact: true})).toHaveValue('125')
-  const catalog = await rpc(page, 'fleetTech.catalog', {instance})
-  await expect(page.locator('.ft-summary')).toContainText(catalog.max_points.toLocaleString('en-US'))
-  const mind = await rpc(page, 'mind.report', {instance})
-  await rpc(page, 'mind.save', {instance, revision: mind.revision, ships: [{name: '杜威', level: 125}, {name: '卡辛', level: 95}]})
-  await page.getByRole('button', {name: '同步已有心智扫描', exact: true}).click()
-  await page.getByLabel('搜索舰名或编号').fill('杜威')
-  const dewey = page.locator('tr[data-group="10102"]')
-  await expect(dewey).toHaveCount(1)
-  await expect(dewey).toHaveClass('ft-complete')
-  await page.getByRole('button', {name: '记录编辑模式', exact: true}).click()
-  await expect(page.getByRole('button', {name: '满星 杜威 (4)', exact: true})).toHaveAttribute('aria-pressed', 'true')
-  const inferred = await rpc(page, 'fleetTech.report', {instance})
-  expect(inferred.ships.find((ship: any) => ship.group_type === 10102).points).toBe(15)
-  expect(inferred.pending_star).toBe(1)
-  await page.getByRole('button', {name: '满星 杜威 (4)', exact: true}).click()
-  await expect(page.getByRole('button', {name: '满星 杜威 (4)', exact: true})).toBeEnabled()
-  await expect.poll(async () => (await rpc(page, 'fleetTech.report', {instance})).ships.find((ship: any) => ship.group_type === 10102).points).toBe(8)
-  await page.reload()
-  await page.getByLabel('搜索舰名或编号').fill('杜威')
-  await page.getByRole('button', {name: '记录编辑模式', exact: true}).click()
-  await expect(page.getByRole('button', {name: '满星 杜威 (4)', exact: true})).toHaveAttribute('aria-pressed', 'false')
-  await page.getByRole('button', {name: '解锁 杜威 (4)', exact: true}).click()
-  await expect(dewey).toHaveClass('ft-unowned')
-  await page.getByRole('button', {name: '同步已有心智扫描', exact: true}).click()
-  await expect(dewey).toHaveClass('ft-unowned')
-  await dewey.getByRole('button', {name: '恢复自动记录', exact: true}).click()
-  await expect(dewey).toHaveClass('ft-complete')
-  await expect(page.getByRole('button', {name: '满星 杜威 (4)', exact: true})).toHaveAttribute('aria-pressed', 'true')
-  await page.getByRole('button', {name: '总属性加成', exact: true}).click()
-  await page.setViewportSize({width: 1795, height: 1380})
-  await choose(page, '白鹰 阵营科技等级', '1')
-  await expect(page.getByLabel('白鹰 阵营科技等级', {exact: true})).toBeEnabled()
-  await page.getByRole('button', {name: '记录编辑模式', exact: true}).click()
-  await page.getByLabel('搜索舰名或编号').fill('')
-  await page.getByRole('button', {name: '总属性加成', exact: true}).click()
-  await page.locator('.ft-table-wrap').evaluate(el => {el.scrollLeft = 0})
-  await page.getByLabel('搜索舰名或编号').blur()
-  await page.getByRole('main').evaluate(el => {el.scrollTop = 0})
-  await page.screenshot({path: test.info().outputPath('fleet-technology-desktop.png'), fullPage: true, animations: 'disabled'})
-})
-
-test('范围校验、跨实例隔离、导航和窄屏表格', async ({page, techInstances}) => {
-  const instance = techInstances.alt
-  const requests: {method: string; params: any}[] = []
-  await page.routeWebSocket('**/api/v1/ws', socket => {
-    const server = socket.connectToServer()
-    socket.onMessage(message => {requests.push(JSON.parse(String(message))); server.send(message)})
-    server.onMessage(message => socket.send(message))
+    await page.setViewportSize({width: 390, height: 600})
+    await expect.poll(overflow).toBeGreaterThan(100)
+    await control.press('End')
+    await expect(lastHeader).toBeInViewport()
+    await page.setViewportSize({width, height: 750})
+    await expect.poll(overflow).toBe(0)
+    await expect(control).toHaveCount(0)
+    await expect.poll(() => region.evaluate(element => element.scrollLeft)).toBe(0)
   })
-  await page.goto(`/#/i/${instance}/task/FleetTechnology`)
-  const catalog = await rpc(page, 'fleetTech.catalog', {instance})
-  await page.getByLabel('最低等级', {exact: true}).fill('126')
-  await page.getByRole('button', {name: '扫描船坞', exact: true}).click()
-  await expect(page.getByRole('alert')).toContainText('等级范围必须满足')
-  expect(requests.filter(r => r.method === 'tasks.run')).toHaveLength(0)
-  // 操作后的报告刷新不能立即抹去校验失败提示。
-  await rpc(page, 'fleetTech.report', {instance})
-  await expect(page.getByRole('alert')).toContainText('等级范围必须满足')
-  await page.getByLabel('最低等级', {exact: true}).fill('90')
-  await page.getByLabel('最高等级', {exact: true}).fill('124')
-  await page.getByRole('button', {name: '扫描船坞', exact: true}).click()
-  await expect.poll(() => requests.filter(r => r.method === 'tasks.run').length).toBe(1)
-  expect(requests.find(r => r.method === 'tasks.run')!.params).toEqual({instance, task: 'FleetTechScan'})
-  const config = await rpc(page, 'config.get', {instance})
-  expect(config.values.FleetTechScan.FleetTech.MaxLevel).toBe(124)
-  expect(config.values.MindCalculatorScan.MindCalculator.MaxLevel).toBe(125)
-  await expect(page.getByRole('button', {name: '停止扫描', exact: true})).toBeVisible()
-  await page.getByRole('button', {name: '停止扫描', exact: true}).click()
-  await page.evaluate(name => {location.hash = `/i/${name}/task/FleetTechnology`}, techInstances.main)
-  await expect(page.locator('.ft-summary')).toContainText(`0 / ${catalog.ships.filter((ship: any) => ship.technology).length}`)
-  await page.getByRole('button', {name: '舰队管理', exact: true}).hover()
-  const menu = page.getByRole('menu', {name: '舰队管理', exact: true})
-  await expect(menu.getByRole('menuitem', {name: '舰队科技', exact: true})).toHaveAttribute('href', /task\/FleetTechnology$/)
-  await page.mouse.move(0, 0)
-  await choose(page, '科技条目', '无科技')
-  await expect(page.locator('.ft-search')).toContainText(String(catalog.ships.filter((ship: any) => !ship.technology).length))
-  await choose(page, '科技条目', '有科技')
-  const faction = page.locator('.ft-filter-row').filter({has: page.locator('strong', {hasText: /^阵营\/分组$/})})
-  await faction.getByRole('button', {name: '白鹰', exact: true}).click()
-  await expect(page.locator('.ft-table-wrap tbody tr').first().locator('td').nth(2)).toHaveText('白鹰')
-  const codeHead = page.getByRole('columnheader', {name: /^编号/})
-  await codeHead.getByRole('button').click()
-  await expect(codeHead).toHaveAttribute('aria-sort', 'descending')
-  const codes = await page.locator('.ft-table-wrap tbody tr td:first-child').allTextContents()
-  expect(codes.map(Number)).toEqual(codes.map(Number).sort((a, b) => b - a))
-  await page.locator('.fleet-technology footer').getByRole('button', {name: '下一页', exact: true}).click()
-  await expect(page.locator('.fleet-technology footer')).toContainText('2 /')
-  await page.setViewportSize({width: 390, height: 844})
-  if ((await page.locator('.app-shell').getAttribute('class'))?.includes('mobile-open')) await page.getByRole('button', {name: '关闭导航', exact: true}).click()
-  // 当前应用保留侧栏约 2px 的边缘；等待收起动画完成再验收内容布局。
-  await expect.poll(() => page.locator('.sidebar').evaluate(el => el.getBoundingClientRect().right)).toBeLessThanOrEqual(3)
-  await page.getByRole('main').evaluate(el => {el.scrollTop = 0})
-  await expect(page.getByRole('heading', {name: '舰队科技列表', exact: true})).toBeVisible()
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true)
-  expect(await page.locator('.ft-table-wrap').evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true)
-  await page.screenshot({path: test.info().outputPath('fleet-technology-mobile.png'), fullPage: true, animations: 'disabled'})
-})
+}
 
-test('保存响应在实例切换后到达时，清理成功提交的旧草稿', async ({page, techInstances}) => {
-  const instance = techInstances.alt, draftKey = `azurpilot.fleet-tech.${instance}`
-  let release: (() => void) | undefined
-  await page.routeWebSocket('**/api/v1/ws', socket => {
-    const server = socket.connectToServer(), methods = new Map<string, string>()
-    socket.onMessage(message => {const value = JSON.parse(String(message)); methods.set(value.id, value.method); server.send(message)})
-    server.onMessage(message => {
-      const value = JSON.parse(String(message))
-      if (value.ok && methods.get(value.id) === 'fleetTech.patch') release = () => socket.send(message)
-      else socket.send(message)
+test('technology milestone data stays legible in dark theme outside edit mode', async ({page}, info) => {
+  const instance = `tech-contrast-${info.testId.replace(/[^a-z0-9]/gi, '').slice(-12)}-${info.retry}`
+  await page.goto('/')
+  await rpc(page, 'instances.create', {name: instance})
+  const original = await rpc(page, 'fleetTech.report', {instance})
+  await rpc(page, 'fleetTech.patch', {instance, revision: original.revision, changes: [{group_type: 10102, owned: true, full_star: true, lv120: true, awakening_pending: true}], nations: {}})
+  await page.goto('about:blank')
+  await page.goto(`/#/i/${instance}/task/FleetAnalysis?tab=technology`)
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'modern-dark')
+  const row = page.locator('#technology-10102')
+  await expect(row.locator('.ft-marked').first()).toBeVisible()
+  await expect(row.locator('.ft-point button').first()).toBeDisabled()
+  const ratios = await row.locator('td:is(.ft-marked,.ft-state-finished,.ft-awakening-pending)').evaluateAll(cells => {
+    const context = document.createElement('canvas').getContext('2d', {willReadFrequently: true})!
+    const luminance = (color: string) => {
+      context.clearRect(0, 0, 1, 1)
+      context.fillStyle = color
+      context.fillRect(0, 0, 1, 1)
+      return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).map(value => {
+        const channel = value / 255
+        return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4
+      }).reduce((sum, value, index) => sum + value * [.2126, .7152, .0722][index], 0)
+    }
+    return cells.flatMap(cell => {
+      const background = luminance(getComputedStyle(cell).backgroundColor)
+      return [cell.querySelector('button,a') ?? cell, ...cell.querySelectorAll('.ft-mark')].map(text => {
+        const foreground = luminance(getComputedStyle(text).color)
+        return (Math.max(background, foreground) + .05) / (Math.min(background, foreground) + .05)
+      })
     })
   })
-  await page.goto(`/#/i/${instance}/task/FleetTechnology`)
-  await page.getByLabel('搜索舰名或编号').fill('杜威')
-  await page.getByRole('button', {name: '记录编辑模式', exact: true}).click()
-  await page.getByRole('button', {name: '满星 杜威 (4)', exact: true}).click()
-  await expect.poll(() => !!release).toBe(true)
-  await page.evaluate(name => {location.hash = `/i/${name}/task/FleetTechnology`}, techInstances.main)
-  await expect(page.getByRole('heading', {name: '舰队科技列表', exact: true})).toBeVisible()
-  expect(await page.evaluate(key => sessionStorage.getItem(key), draftKey)).not.toBeNull()
-  release!()
-  await expect.poll(() => page.evaluate(key => sessionStorage.getItem(key), draftKey)).toBeNull()
-  await page.evaluate(name => {location.hash = `/i/${name}/task/FleetTechnology`}, instance)
-  await expect(page.getByRole('button', {name: /^保存待提交修改/})).toHaveCount(0)
-  await page.getByLabel('搜索舰名或编号').fill('杜威')
-  if (await page.getByRole('button', {name: '记录编辑模式', exact: true}).getAttribute('aria-pressed') !== 'true') await page.getByRole('button', {name: '记录编辑模式', exact: true}).click()
-  await expect(page.getByRole('button', {name: '满星 杜威 (4)', exact: true})).toHaveAttribute('aria-pressed', 'true')
+  expect(ratios.length).toBeGreaterThan(5)
+  for (const ratio of ratios) expect(ratio).toBeGreaterThanOrEqual(4.5)
+  await expect(row.locator('.ft-point button').first()).toHaveCSS('opacity', '1')
 })
 
-test('Wiki 状态着色与单击保存，保留等级端点和无科技舰船，重名互不覆盖', async ({page, techInstances}) => {
-  const instance = techInstances.alt
-  await page.goto(`/#/i/${instance}/task/FleetTechnology`)
-  const initial = await rpc(page, 'fleetTech.report', {instance})
-  await rpc(page, 'fleetTech.patch', {instance, revision: initial.revision, changes: [
-    {group_type: 10102, level: 105}, {group_type: 10103, level: 120}, {group_type: 10220, level: 105},
-    {group_type: 30507, level: 120}, {group_type: 30702, level: 120},
+test('sticky technology header paints its own separators over scrolled rows', async ({page}, info) => {
+  await page.setViewportSize({width: 1050, height: 780})
+  const instance = `tech-header-${info.testId.replace(/[^a-z0-9]/gi, '').slice(-12)}-${info.retry}`
+  await page.goto('/')
+  await rpc(page, 'instances.create', {name: instance})
+  await page.goto('about:blank')
+  await page.goto(`/#/i/${instance}/task/FleetAnalysis?tab=technology`)
+
+  const region = page.getByRole('region', {name: '舰队科技', exact: true})
+  const header = region.locator('thead')
+  await header.scrollIntoViewIfNeeded()
+  const clip = await region.evaluate(element => {
+    element.scrollTop = 113
+    element.scrollLeft = 80
+    const regionBounds = element.getBoundingClientRect()
+    const headerBounds = element.querySelector('thead')!.getBoundingClientRect()
+    const x = Math.ceil(regionBounds.left), y = Math.ceil(headerBounds.top)
+    return {x, y, width: Math.floor(regionBounds.right) - x, height: Math.floor(headerBounds.bottom) - y}
+  })
+  const original = await page.screenshot({clip})
+  await page.addStyleTag({content: '.fleet-technology tbody td { background: magenta !important; }'})
+  const overRecoloredRows = await page.screenshot({clip})
+  expect(overRecoloredRows.equals(original)).toBe(true)
+  for (const cell of await header.locator('th').all()) {
+    await expect(cell).toHaveCSS('border-bottom-width', '1px')
+    await expect(cell).toHaveCSS('border-bottom-style', 'solid')
+  }
+})
+
+test('wheel and drag reach both ends while the ship name stays in view on wider tables', async ({page}, info) => {
+  await page.setViewportSize({width: 1050, height: 780})
+  const instance = `tech-scroll-${info.testId.replace(/[^a-z0-9]/gi, '').slice(-12)}-${info.retry}`
+  await page.goto('/')
+  await rpc(page, 'instances.create', {name: instance})
+  await page.goto('about:blank')
+  await page.goto(`/#/i/${instance}/task/FleetAnalysis?tab=technology`)
+
+  const region = page.getByRole('region', {name: '舰队科技', exact: true})
+  const horizontal = page.locator('.fleet-technology [data-slot=table-scroll-control]')
+  const name = region.locator('thead th').filter({hasText: '名称'})
+  const lastColumn = region.getByRole('columnheader').filter({hasText: '满级待觉醒'})
+  const main = page.locator('main')
+  const innerScroll = () => region.evaluate(element => element.scrollTop)
+  const pageScroll = () => main.evaluate(element => element.scrollTop)
+  await region.scrollIntoViewIfNeeded()
+  await expect(horizontal).toBeInViewport()
+  await expect(name).toHaveCSS('position', 'sticky')
+  await region.hover({position: {x: 240, y: 130}})
+  const pageBeforeWheel = await pageScroll()
+  await page.mouse.wheel(0, 180)
+  await expect.poll(innerScroll).toBeGreaterThan(100)
+  expect(await pageScroll()).toBe(pageBeforeWheel)
+
+  await horizontal.press('Home')
+  const drag = (await horizontal.boundingBox())!
+  await page.mouse.move(drag.x + 15, drag.y + drag.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(drag.x + drag.width * 0.75, drag.y + drag.height / 2, {steps: 8})
+  await page.mouse.up()
+  await expect.poll(() => region.evaluate(element => element.scrollLeft / (element.scrollWidth - element.clientWidth))).toBeGreaterThan(0.5)
+  await expect.poll(async () => (await name.boundingBox())!.x - (await region.boundingBox())!.x).toBeCloseTo(0, 0)
+  await horizontal.press('End')
+  await expect.poll(() => region.evaluate(element => element.scrollWidth - element.clientWidth - element.scrollLeft)).toBeLessThanOrEqual(1)
+  await expect(lastColumn).toBeInViewport()
+  await name.getByRole('button').focus()
+  await page.keyboard.press('Tab')
+  const faction = region.getByRole('button', {name: '阵营/分组', exact: true})
+  await expect(faction).toBeFocused()
+  await expect.poll(() => faction.evaluate(element => {
+    const {x, y, width, height} = element.getBoundingClientRect()
+    return element.contains(document.elementFromPoint(x + width / 2, y + height / 2))
+  })).toBe(true)
+
+  // Drag the native vertical thumb, then continue scrolling the page at either boundary.
+  await region.evaluate(element => {element.scrollTop = 0})
+  await expect.poll(innerScroll).toBe(0)
+  const geometry = await region.evaluate(element => {
+    const {left, right, top} = element.getBoundingClientRect()
+    return {x: (left + element.clientWidth + right) / 2, y: top + 6, gutter: right - left - element.clientWidth}
+  })
+  expect(geometry.gutter).toBeGreaterThanOrEqual(8)
+  await page.mouse.move(geometry.x, geometry.y)
+  await page.mouse.down()
+  await page.mouse.move(geometry.x, geometry.y + 120, {steps: 8})
+  await page.mouse.up()
+  await expect.poll(innerScroll).toBeGreaterThan(1000)
+  await region.evaluate(element => {
+    const main = element.closest('main')!
+    main.scrollTop += element.getBoundingClientRect().top - main.getBoundingClientRect().top - 225
+    element.scrollTop = element.scrollHeight
+  })
+  const bottomTarget = (await region.boundingBox())!
+  await page.mouse.move(bottomTarget.x + 240, bottomTarget.y + 130)
+  const beforeBottomWheel = await pageScroll()
+  expect(beforeBottomWheel).toBeLessThan(await main.evaluate(element => element.scrollHeight - element.clientHeight))
+  await page.mouse.wheel(0, 500)
+  await page.mouse.wheel(0, 500)
+  await expect.poll(pageScroll).toBeGreaterThan(beforeBottomWheel)
+  await region.evaluate(element => {element.scrollTop = 0})
+  const beforeTopWheel = await pageScroll()
+  await page.mouse.wheel(0, -500)
+  await expect.poll(pageScroll).toBeLessThan(beforeTopWheel)
+
+  await page.setViewportSize({width: 390, height: 550})
+  await horizontal.scrollIntoViewIfNeeded()
+  await expect(name).not.toHaveCSS('position', 'sticky')
+  const longName = region.locator('tbody .ft-name a').first()
+  await longName.evaluate(element => {element.textContent = 'A long localized ship name that must stay readable on a narrow screen'})
+  await expect.poll(() => longName.evaluate(element => {
+    const text = document.createRange()
+    text.selectNodeContents(element)
+    return text.getBoundingClientRect().width - element.getBoundingClientRect().width
+  })).toBeLessThanOrEqual(1)
+  await horizontal.press('End')
+  await expect(lastColumn).toBeInViewport()
+  await expect.poll(() => main.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
+})
+
+test('technology reload stays in the page header and preserves the draft', async ({page}, info) => {
+  await page.setViewportSize({width: 390, height: 844})
+  const instance = `tech-reload-${info.testId.replace(/[^a-z0-9]/gi, '').slice(-12)}-${info.retry}`
+  await page.goto('/'); await rpc(page, 'instances.create', {name: instance}); await page.goto('about:blank')
+  const requests: Array<{id: string; method: string}> = [], responses: string[] = []
+  let releaseCatalog: (() => void) | undefined
+  await routeRpc(page, socket => {
+    const server = socket.connectToServer()
+    socket.onMessage(message => {
+      const request = JSON.parse(message)
+      if (request.type === 'request' && /^(fleetTech|dock)\./.test(request.method)) requests.push(request)
+      server.send(message)
+    })
+    server.onMessage(message => {
+      const response = JSON.parse(message)
+      if (!releaseCatalog && response.type === 'response' && requests.some(request => request.id === response.id && request.method === 'fleetTech.catalog')) {
+        releaseCatalog = () => socket.send(JSON.stringify({...response, ok: false, error: {code: 'INTERNAL_ERROR', message: '测试图鉴读取失败'}}))
+        return
+      }
+      if (response.type === 'response') responses.push(response.id)
+      socket.send(message)
+    })
+  })
+  await page.goto(`/#/i/${instance}/task/FleetAnalysis?tab=technology`)
+  const reload = page.getByRole('button', {name: '重新载入', exact: true})
+  await expect(reload).toHaveCount(1)
+  await expect(reload).toBeVisible()
+  const original = await reload.elementHandle()
+  expect(original).not.toBeNull()
+  await expect.poll(() => !!releaseCatalog).toBe(true)
+  await expect(reload).toBeEnabled()
+  await reload.click()
+  releaseCatalog!()
+  await expect(page.getByText('测试图鉴读取失败', {exact: true})).toBeVisible()
+  await expect(reload).toBeEnabled()
+  const technologyRequests = () => requests.filter(request => request.method.startsWith('fleetTech.')).map(request => request.method).sort()
+  expect(technologyRequests()).toEqual(['fleetTech.catalog', 'fleetTech.report'])
+  await reload.click()
+  expect(await reload.evaluate((element, initial) => element === initial, original)).toBe(true)
+  await page.getByLabel('搜索舰名', {exact: true}).fill('杜威')
+  expect(technologyRequests()).toEqual(['fleetTech.catalog', 'fleetTech.catalog', 'fleetTech.report', 'fleetTech.report'])
+  await page.getByRole('button', {name: '记录编辑模式', exact: true}).click()
+  const milestone = page.getByRole('button', {name: '杜威 · 获得 · 未完成', exact: true})
+  await milestone.click()
+  const changed = page.getByRole('button', {name: '杜威 · 获得 · 已完成', exact: true})
+  await expect(changed).toHaveAttribute('aria-pressed', 'true')
+  await expect(reload).toHaveCount(1)
+  const reloadBox = await reload.boundingBox(), tabsBox = await page.getByRole('tablist', {name: '舰船数据'}).boundingBox()
+  expect(reloadBox).not.toBeNull(); expect(tabsBox).not.toBeNull()
+  expect(reloadBox!.y + reloadBox!.height).toBeLessThanOrEqual(tabsBox!.y)
+  const start = requests.length
+  await reload.click()
+  await expect.poll(() => requests.slice(start).map(request => request.method)).toEqual(['fleetTech.report'])
+  await expect.poll(() => responses.includes(requests[start].id)).toBe(true)
+  expect(requests.slice(start).map(request => request.method)).toEqual(['fleetTech.report'])
+  await expect(changed).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', {name: '放弃草稿', exact: true})).toBeVisible()
+  for (const tab of ['我的舰船', '养成计算', '扫描更新']) {
+    await page.getByRole('tab', {name: tab, exact: true}).click()
+    await expect(reload).toHaveCount(1)
+    await expect(reload).toBeEnabled()
+    expect(await reload.evaluate((element, initial) => element === initial, original)).toBe(true)
+  }
+  await page.getByRole('tab', {name: '舰队科技', exact: true}).click()
+  await expect(reload).toHaveCount(1)
+  expect(await reload.evaluate((element, initial) => element === initial, original)).toBe(true)
+  await expect(changed).toHaveAttribute('aria-pressed', 'true')
+})
+
+test('Tempesta sailing ships respect front and back positions', async ({page}, info) => {
+  const instance = `tech-position-${info.testId.replace(/[^a-z0-9]/gi, '').slice(-12)}-${info.retry}`
+  await page.goto('/'); await rpc(page, 'instances.create', {name: instance}); await page.goto('about:blank'); await page.goto('/')
+  await page.goto(`/#/i/${instance}/task/FleetAnalysis?tab=technology`)
+  await page.getByRole('button', {name: '飓风', exact: true}).click()
+  const type = page.locator('.ft-filter-row').first()
+  const rows = page.locator('.ft-table-wrap tbody tr[data-group]')
+  const sailingS = ['960001:皇家财富号', '960004:玛丽·西莱斯特号', '960005:维达号', '960009:和睦号', '960011:海豚号', '960016:冒险号', '960018:铁角号']
+  const sailingV = ['960003:金鹿号', '960006:加里冒险号', '960008:幻想号', '960010:朴茨茅斯冒险号', '960013:莱姆号', '960015:皇家詹姆斯号', '960017:水星号', '960020:长蛇号']
+  const sailingM = ['960002:圣马丁号', '960007:冈依沙瓦号', '960012:安妮女王复仇号', '960014:珍珠号', '960019:塞利米耶号', '960021:雷伊尔·贝号']
+  async function expectShips(expected: string[]) {
+    await expect.poll(() => rows.evaluateAll(elements => elements.map(element => `${element.getAttribute('data-group')}:${element.querySelector('.ft-name')?.textContent?.trim()}`).sort())).toEqual([...expected].sort())
+  }
+  await type.getByRole('button', {name: '前排先锋', exact: true}).click()
+  await expectShips(sailingV)
+  await type.getByRole('button', {name: '前排先锋', exact: true}).click()
+  await type.getByRole('button', {name: '后排主力', exact: true}).click()
+  await expectShips(sailingM)
+  await type.getByRole('button', {name: '后排主力', exact: true}).click()
+  await type.getByRole('button', {name: '风帆', exact: true}).click()
+  await expectShips([...sailingS, ...sailingV, ...sailingM])
+})
+
+test('inline milestones preview dependency changes and save together independently of holdings', async ({page}, info) => {
+  const instance = `tech-facts-${info.testId.replace(/[^a-z0-9]/gi, '').slice(-12)}-${info.retry}`
+  await page.goto('/'); await rpc(page, 'instances.create', {name: instance}); await page.goto('about:blank')
+  let holdWrite = false
+  let releaseReport: (() => void) | undefined, releaseSave: (() => void) | undefined
+  await routeRpc(page, socket => {
+    const server = socket.connectToServer()
+    const methods = new Map<string, string>()
+    socket.onMessage(message => {
+      const request = JSON.parse(message)
+      if (request.type === 'request') methods.set(request.id, request.method)
+      server.send(message)
+    })
+    server.onMessage(message => {
+      const response = JSON.parse(message)
+      if (response.type === 'response' && holdWrite) {
+        const method = methods.get(response.id)
+        if (method === 'fleetTech.report' && !releaseReport) {
+          releaseReport = () => socket.send(message)
+          return
+        }
+        if (method === 'fleetTech.patch' && !releaseSave) {
+          releaseSave = () => socket.send(message)
+          return
+        }
+      }
+      socket.send(message)
+    })
+  })
+  await page.goto(`/#/i/${instance}/task/FleetAnalysis?tab=technology&group=10102`)
+  await page.getByLabel('搜索舰名', {exact: true}).fill('杜威')
+  const row = page.locator('.ft-table-wrap tbody tr[data-group="10102"]')
+  const milestone = (stage: string, state: string) => row.getByRole('button', {name: `杜威 · ${stage} · ${state}`, exact: true})
+  await expect(milestone('Lv.120', '未完成')).toBeDisabled()
+  await page.getByRole('button', {name: '记录编辑模式', exact: true}).click()
+  await milestone('Lv.120', '未完成').click()
+  for (const stage of ['获得', '满星', 'Lv.120']) await expect(milestone(stage, '已完成')).toHaveAttribute('aria-pressed', 'true')
+  const before = await rpc(page, 'fleetTech.report', {instance})
+  expect(before.ships.find(ship => ship.group_type === 10102)).toMatchObject({owned: false, full_star: false, lv120: false})
+  await expect(page.getByRole('button', {name: '合并舰船数据', exact: true})).toBeDisabled()
+  const reload = page.getByRole('button', {name: '重新载入', exact: true})
+  holdWrite = true
+  await reload.click()
+  await expect.poll(() => !!releaseReport).toBe(true)
+  await page.getByRole('button', {name: '保存', exact: true}).click()
+  await expect.poll(() => !!releaseSave).toBe(true)
+  await expect(reload).toBeDisabled()
+  releaseSave!()
+  await expect(page.locator('.ft-modified')).toHaveCount(0)
+  await expect(page.getByRole('button', {name: '保存', exact: true})).toBeDisabled()
+  await expect(reload).toBeEnabled()
+  releaseReport!()
+  const saved = await rpc(page, 'fleetTech.report', {instance})
+  expect(saved.ships.find(ship => ship.group_type === 10102)).toMatchObject({owned: true, full_star: true, lv120: true, current_count: 0, points: 15})
+  await milestone('满星', '已完成').click()
+  await expect(milestone('Lv.120', '未完成')).toHaveAttribute('aria-pressed', 'false')
+  await expect(milestone('获得', '已完成')).toHaveAttribute('aria-pressed', 'true')
+  await page.getByRole('button', {name: '放弃草稿', exact: true}).click()
+  await expect(milestone('Lv.120', '已完成')).toBeVisible()
+  await milestone('获得', '已完成').click()
+  for (const stage of ['获得', '满星', 'Lv.120']) await expect(milestone(stage, '未完成')).toHaveAttribute('aria-pressed', 'false')
+  await page.getByRole('button', {name: '保存', exact: true}).click()
+  await expect(page.locator('.ft-modified')).toHaveCount(0)
+  await expect(page.getByRole('button', {name: '保存', exact: true})).toBeDisabled()
+  await page.reload()
+  await expect(milestone('Lv.120', '未完成')).toBeVisible()
+  const cleared = await rpc(page, 'fleetTech.report', {instance})
+  expect(cleared.ships.find(ship => ship.group_type === 10102)).toMatchObject({owned: false, full_star: false, lv120: false, points: 0})
+})
+
+test('manual milestones survive current copies until explicit merge and remain after retirement', async ({page}, info) => {
+  const instance = `tech-retire-${info.testId.replace(/[^a-z0-9]/gi, '').slice(-12)}-${info.retry}`
+  await page.goto('/'); await rpc(page, 'instances.create', {name: instance}); await page.goto('about:blank'); await page.goto('/')
+  const empty = await rpc(page, 'dock.report', {instance})
+  const dock = await rpc(page, 'dock.patch', {instance, revision: empty.revision, changes: [
+    {name: '杜威', group_type: 10102, level: 120, full_star: true, rarity: 'R', base_rarity: 'R', extra_exp: 0},
   ]})
-  await page.getByRole('button', {name: '重新载入', exact: true}).click()
-  const dewey = page.locator('tr[data-group="10102"]')
-  await expect(dewey.locator('.ft-unlock')).toHaveClass(/ft-marked/)
-  await expect(dewey.locator('.ft-completion')).not.toHaveClass(/ft-marked/)
-  expect(await dewey.locator('.ft-unlock').evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(135, 246, 214)')
-  expect(await dewey.locator('.ft-name').evaluate(el => getComputedStyle(el).backgroundColor)).not.toBe('rgb(135, 246, 214)')
-  await expect(dewey.getByRole('button', {name: /^完成 /})).toHaveCount(0)
+  const card = dock.ships[0]
+  await page.goto(`/#/i/${instance}/task/FleetAnalysis?tab=technology&group=10102`)
+  await page.getByLabel('搜索舰名', {exact: true}).fill('杜威')
+  const row = page.locator('.ft-table-wrap tbody tr[data-group="10102"]')
+  const milestone = (stage: string, state: string) => row.getByRole('button', {name: `杜威 · ${stage} · ${state}`, exact: true})
+  await expect(milestone('Lv.120', '已完成')).toBeVisible()
   await page.getByRole('button', {name: '记录编辑模式', exact: true}).click()
-  const complete = page.getByRole('button', {name: '完成 杜威 (4)', exact: true})
-  await complete.click()
-  await expect(dewey.locator('.ft-completion')).toHaveClass(/ft-marked/)
-  expect(await dewey.locator('.ft-name').evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(135, 246, 214)')
-  await expect(complete).toBeEnabled()
+  await milestone('获得', '已完成').click()
+  await page.getByRole('button', {name: '保存', exact: true}).click()
+  await expect(page.locator('.ft-modified')).toHaveCount(0)
+  await expect(page.getByRole('button', {name: '保存', exact: true})).toBeDisabled()
   await page.reload()
-  await page.getByRole('button', {name: '记录编辑模式', exact: true}).click()
-  await complete.click()
-  await expect(dewey.getByLabel('记录等级 杜威 (4)', {exact: true})).toHaveValue('105')
-  expect(await dewey.locator('.ft-name').evaluate(el => getComputedStyle(el).backgroundColor)).not.toBe('rgb(135, 246, 214)')
-  await expect(complete).toBeEnabled()
-  await page.getByRole('button', {name: '解锁 杜威 (4)', exact: true}).click()
-  await expect(dewey.locator('.ft-unlock')).not.toHaveClass(/ft-marked/)
-  await expect(page.getByRole('button', {name: '解锁 杜威 (4)', exact: true})).toBeEnabled()
-  await page.getByRole('button', {name: '解锁 杜威 (4)', exact: true}).click()
-  await expect(dewey.locator('.ft-unlock')).toHaveClass(/ft-marked/)
-  await expect(page.getByRole('button', {name: '解锁 杜威 (4)', exact: true})).toBeEnabled()
-
-  const cassin = page.locator('tr[data-group="10103"]'), cassinComplete = page.getByRole('button', {name: '完成 卡辛 (5)', exact: true})
-  await cassinComplete.click()
-  await expect(cassin.getByLabel('记录等级 卡辛 (5)', {exact: true})).toHaveValue('100')
-  await expect(cassinComplete).toBeEnabled()
+  await expect(milestone('Lv.120', '未完成')).toBeVisible()
+  const corrected = await rpc(page, 'fleetTech.report', {instance})
+  expect(corrected.ships.find(ship => ship.group_type === 10102)).toMatchObject({owned: false, full_star: false, lv120: false, current_count: 1, current_level: 120})
+  await page.getByRole('button', {name: '合并舰船数据', exact: true}).click()
+  await expect(milestone('Lv.120', '已完成')).toBeVisible()
+  // 用刷新验证 mock 持久化了这次显式合并，而不只是返回一次预览。
   await page.reload()
-  await page.getByRole('button', {name: '记录编辑模式', exact: true}).click()
-  await cassinComplete.click()
-  await expect(cassin.getByLabel('记录等级 卡辛 (5)', {exact: true})).toHaveValue('120')
-  await expect(cassinComplete).toBeEnabled()
-
-  await page.getByLabel('搜索舰名或编号').fill('小克利夫兰')
-  const little = page.locator('tr[data-group="10220"]')
-  await expect(little.locator('td').nth(4)).toHaveText('—')
-  await little.getByRole('button', {name: /^完成 /}).click()
-  await expect(little.getByLabel('记录等级 小克利夫兰 (391)', {exact: true})).toHaveValue('120')
-  await expect(little.getByRole('button', {name: /^完成 /})).toBeEnabled()
+  await expect(milestone('Lv.120', '已完成')).toBeVisible()
+  const current = await rpc(page, 'dock.report', {instance})
+  await rpc(page, 'dock.patch', {instance, revision: current.revision, changes: [{id: card.id, delete: true}]})
   await page.reload()
-  await page.getByLabel('搜索舰名或编号').fill('小克利夫兰')
-  await page.getByRole('button', {name: '记录编辑模式', exact: true}).click()
-  await little.getByRole('button', {name: /^完成 /}).click()
-  await expect(little.getByLabel('记录等级 小克利夫兰 (391)', {exact: true})).toHaveValue('105')
-  await expect(little.getByRole('button', {name: /^完成 /})).toBeEnabled()
-
-  await page.getByLabel('搜索舰名或编号').fill('加贺')
-  const battleship = page.locator('tr[data-group="30507"]'), carrier = page.locator('tr[data-group="30702"]')
-  await battleship.getByRole('button', {name: /^解锁 /}).click()
-  await expect(battleship.locator('.ft-unlock')).not.toHaveClass(/ft-marked/)
-  await expect(carrier.locator('.ft-unlock')).toHaveClass(/ft-marked/)
-  await expect(battleship.getByRole('button', {name: /^解锁 /})).toBeEnabled()
-  await page.getByLabel('搜索舰名或编号').fill('')
-  await page.locator('.ft-filter-row').filter({has: page.locator('strong', {hasText: /^阵营\/分组$/})}).getByRole('button', {name: 'μ兵装', exact: true}).click()
-  await expect(page.locator('.ft-table-wrap tbody tr').first()).toContainText('μ兵装')
-  await expect(page.getByRole('button', {name: '待记录', exact: true})).toHaveCount(0)
+  const retired = await rpc(page, 'fleetTech.report', {instance})
+  expect(retired.ships.find(ship => ship.group_type === 10102)).toMatchObject({owned: true, full_star: true, lv120: true, current_count: 0, points: 15})
+  await expect(page.getByRole('button', {name: '记录编辑模式', exact: true})).toHaveAttribute('aria-pressed', 'true')
+  await milestone('Lv.120', '已完成').click()
+  await expect(milestone('获得', '已完成')).toBeVisible()
+  await expect(milestone('满星', '已完成')).toBeVisible()
+  await page.getByRole('button', {name: '保存', exact: true}).click()
+  await expect(page.locator('.ft-modified')).toHaveCount(0)
+  await expect(page.getByRole('button', {name: '保存', exact: true})).toBeDisabled()
+  await page.getByRole('button', {name: '合并舰船数据', exact: true}).click()
+  await page.reload()
+  const after = await rpc(page, 'fleetTech.report', {instance})
+  expect(after.ships.find(ship => ship.group_type === 10102)).toMatchObject({owned: true, full_star: true, lv120: false, points: 10})
 })

@@ -83,8 +83,37 @@ class TestResourceStorageCompatibility(unittest.TestCase):
 
         with patch.object(resource_stats, 'async_record_resource_snapshot') as record_async, \
                 patch.object(resource_stats, 'record_resource_snapshot') as record_sync:
-            recorder._record_all_resource_snapshot()
+            recorder._record_all_resource_snapshot({'ActionPoint': 200}, action_point_total=1800)
 
         record_async.assert_called_once_with('alas', {'ActionPoint': 200, 'ActionPointTotal': 1800},
-                                             observed_at=stamp)
+                                             observed_at=stamp, carry_forward=True)
         record_sync.assert_not_called()
+
+    def test_current_only_read_does_not_reuse_old_config_total(self):
+        config = SimpleNamespace(config_name='alas', modified={'Dashboard.ActionPoint.Total': 1000},
+                                 data={'Dashboard': {'ActionPoint': {'Value': 200, 'Total': 1000}}})
+        recorder = LogRes(config)
+        recorder.__dict__['groups'] = ['ActionPoint']
+        with patch.object(resource_stats, 'queue_resource_snapshot') as queued:
+            recorder._record_all_resource_snapshot({'ActionPoint': 190})
+        queued.assert_called_once_with('alas', {'ActionPoint': 190}, observed_at=None, carry_forward=True)
+
+    def test_queued_snapshot_upgrades_total_column_and_carries_latest_values(self):
+        from module.persistence.write_queue import WriteQueue
+
+        database = resource_stats._database()
+        database.ensure_ready()
+        with database.transaction() as conn:
+            conn.execute('ALTER TABLE resource_snapshots DROP COLUMN action_point_total')
+        queue = WriteQueue()
+        with patch('module.persistence.write_queue.write_queue', queue), patch.object(queue, '_schedule'):
+            resource_stats.queue_resource_snapshot('alas', {'ActionPoint': 200, 'ActionPointTotal': 1800},
+                                                    carry_forward=True)
+            resource_stats.queue_resource_snapshot('alas', {'Oil': 1234}, carry_forward=True)
+            self.assertTrue(queue.flush())
+
+        rows = resource_stats.get_resource_timeline('alas')
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1]['oil'], 1234)
+        self.assertEqual(rows[1]['action_point'], 200)
+        self.assertEqual(rows[1]['action_point_total'], 1800)

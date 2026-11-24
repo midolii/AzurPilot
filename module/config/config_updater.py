@@ -29,13 +29,16 @@
 import re
 import typing as t
 from copy import deepcopy
+from pathlib import Path
 
 from cached_property import cached_property
 
 from deploy.utils import DEPLOY_TEMPLATE, poor_yaml_read, poor_yaml_write
 from module.base.timer import timer
+from module.campaign.stage_name import normalize_event_stage
 from module.config.deep import deep_default, deep_get, deep_iter, deep_set
 from module.config.env import IS_ON_PHONE_CLOUD
+from module.config.fleet_legacy import LEGACY_PATHS
 from module.config.server import VALID_CHANNEL_PACKAGE, VALID_PACKAGE, VALID_SERVER_LIST, to_package, to_server
 from module.config.redirect_utils.shop import migrate_shop_options
 from module.config.task_priority import get_scheduler_tasks, merge_task_priority
@@ -66,6 +69,8 @@ ARCHIVES_PREFIX = {
 MAINS = ['Main', 'Main2', 'Main3']
 EVENTS = ['Event', 'Event2', 'Event3', 'EventA', 'EventB', 'EventC', 'EventD', 'EventSp']
 GEMS_FARMINGS = ['GemsFarming', 'ThreeOilLowCost']
+# 根据关卡名在主线与所选活动之间切换的任务。
+MIXED_CAMPAIGNS = GEMS_FARMINGS + ['OperationHandover']
 RAIDS = ['Raid', 'RaidDaily', 'RaidScuttle']
 WAR_ARCHIVES = ['WarArchives']
 COALITIONS = ['Coalition', 'CoalitionSp', 'CoalitionScuttle']
@@ -84,14 +89,38 @@ def campaign_event_options(data, args):
     return options
 
 
+def _event_stage_exists(folder, stage):
+    """Apply runtime event aliases before checking whether the selected map exists."""
+    if not isinstance(stage, str) or not stage.strip():
+        return False
+    name = re.sub(r'\s+', '', stage).lower()
+    name = re.sub(r'^([a-z]+)-(\d+)$', r'\1\2', name)
+    if name and name[0].isdigit():
+        name = 'campaign_' + name.replace('-', '_')
+    if name in ('d3-3', 'd3_3') and (folder / 'd3_3.py').is_file():
+        name = 'd3_3'
+    return (folder / (normalize_event_stage(name, folder.name) + '.py')).is_file()
+
+
 def refresh_campaign_events(data, args, is_template=False):
-    """在内存配置中刷新已结束的活动，保留档案选择与主线刷图语义。"""
+    """刷新已结束的活动，避免旧关卡名指向新活动中不存在的地图。"""
     options = campaign_event_options(data, args)
     if not is_template:
-        for task in EVENTS + RAIDS + COALITIONS + GEMS_FARMINGS:
+        for task in EVENTS + RAIDS + COALITIONS + MIXED_CAMPAIGNS:
             candidates = options.get(task, [])
             if candidates and deep_get(data, f'{task}.Campaign.Event', 'campaign_main') not in candidates:
                 deep_set(data, f'{task}.Campaign.Event', candidates[0])
+            if task in EVENTS and candidates:
+                event = deep_get(data, f'{task}.Campaign.Event', 'campaign_main')
+                folder = Path(__file__).resolve().parents[2] / 'campaign' / event
+                if folder.is_dir() and not _event_stage_exists(
+                        folder, deep_get(data, f'{task}.Campaign.Name')):
+                    # D3 can normalize to ht6 in a T-chapter event with no ht6.py.
+                    preferred = ('sp', 't1', 'a1', 'd3') if task == 'EventSp' else (
+                        't1', 'a1', 'd3', 'sp')
+                    fallback = next((name for name in preferred if (folder / (name + '.py')).is_file()), None)
+                    if fallback:
+                        deep_set(data, f'{task}.Campaign.Name', fallback.upper())
     for task in WAR_ARCHIVES:
         candidates = options.get(task, [])
         if candidates and deep_get(data, f'{task}.Campaign.Event', 'campaign_main') == 'campaign_main':
@@ -557,7 +586,7 @@ class ConfigGenerator:
                             for task in RAIDS:
                                 insert(task)
                     elif event.is_war_archives:
-                        for task in WAR_ARCHIVES:
+                        for task in WAR_ARCHIVES + ['OperationHandover']:
                             insert(task)
                     elif event.is_coalition:
                         if not hasattr(self, f'_{server}_latest_coalition_date'):
@@ -569,10 +598,10 @@ class ConfigGenerator:
                         if not hasattr(self, f'_{server}_latest_event_date'):
                             setattr(self, f'_{server}_latest_event_date', int(event.date))
                         if int(event.date) == getattr(self, f'_{server}_latest_event_date'):
-                            for task in EVENTS + GEMS_FARMINGS:
+                            for task in EVENTS + MIXED_CAMPAIGNS:
                                 insert(task)
 
-        for task in EVENTS + GEMS_FARMINGS + WAR_ARCHIVES + RAIDS + COALITIONS:
+        for task in EVENTS + MIXED_CAMPAIGNS + WAR_ARCHIVES + RAIDS + COALITIONS:
             latest = {}
             for server in ARCHIVES_PREFIX.keys():
                 latest[server] = deep_get(self.args, keys=f'{task}.Campaign.Event.option_{server}', default=[])
@@ -585,23 +614,12 @@ class ConfigGenerator:
 
     @staticmethod
     def generate_deploy_template():
-        """根据基础模板生成各环境（国内镜像、AidLux、Docker、Linux）的部署配置模板。"""
+        """根据基础模板生成各环境（国内镜像、Linux）的部署配置模板。"""
         template = poor_yaml_read(DEPLOY_TEMPLATE)
         cn = {
             'Repository': 'git://git.pull/AzurPilot',
             'PypiMirror': 'https://mirrors.aliyun.com/pypi/simple',
             'Language': 'zh-CN',
-        }
-        aidlux = {
-            'GitExecutable': './.venv/bin/git',
-            'PythonExecutable': './.venv/bin/python',
-            'AdbExecutable': './.venv/bin/adb',
-        }
-
-        docker = {
-            'GitExecutable': './.venv/bin/git',
-            'PythonExecutable': './.venv/bin/python',
-            'AdbExecutable': './.venv/bin/adb',
         }
 
         linux = {
@@ -621,10 +639,6 @@ class ConfigGenerator:
 
         update('template')
         update('template-cn', cn)
-        update('template-AidLux', aidlux)
-        update('template-AidLux-cn', aidlux, cn)
-        update('template-docker', docker)
-        update('template-docker-cn', docker, cn)
         update('template-linux', linux)
         update('template-linux-cn', linux, cn)
 
@@ -666,6 +680,7 @@ class ConfigGenerator:
 class ConfigUpdater:
     # 格式：source, target, (可选) convert_func
     redirection = [
+        ('FleetInfo', 'FleetInfo.FleetTraining.CheckIntervalHours', fleet_training_interval_redirect),
         ('OpsiGeneral.OpsiGeneral.ActionPointCheckInterval',
          'OpsiHazard1Leveling.OpsiHazard1Leveling.ActionPointCheckInterval'),
         ('OpsiGeneral.OpsiGeneral.SkipStrategicSearchCheck',
@@ -774,6 +789,13 @@ class ConfigUpdater:
             更新后的配置字典。
         """
         new = {}
+        # 保留尚未显式迁移的旧内容；不解析、不导入，也不作为分析数据源。
+        if not is_template:
+            missing = object()
+            for path in LEGACY_PATHS:
+                value = deep_get(old, path, missing)
+                if value is not missing:
+                    deep_set(new, path, deepcopy(value))
         # 交易玩家身份不是可编辑参数，运行器迁移必须原样保留。
         if not is_template and '_stockInstance' in old:
             new['_stockInstance'] = old['_stockInstance']
@@ -792,11 +814,6 @@ class ConfigUpdater:
             value = parse_value(value, data=data)
             deep_set(new, keys=keys, value=value)
 
-        # 处理 AzurStatsID
-        if is_template:
-            deep_set(new, 'Alas.DropRecord.AzurStatsID', None)
-        else:
-            deep_default(new, 'Alas.DropRecord.AzurStatsID', random_id())
         # 更新到最新活动
         refresh_campaign_events(new, self.args, is_template=is_template)
 
@@ -821,6 +838,16 @@ class ConfigUpdater:
 
         if not is_template:
             new = self.config_redirect(old, new)
+            # 在 OpsiRecord 拆分后统一清洗旧档位；只保存的科研/委托按新三档迁移。
+            drop = deep_get(new, 'Alas.DropRecord')
+            old_drop = deep_get(old, 'Alas.DropRecord', {})
+            for arg in ('ResearchRecord', 'CommissionRecord'):
+                # parse_value 已将不再合法的旧选项替换成默认值，迁移时需读原值。
+                if old_drop.get(arg) == 'save':
+                    drop[arg] = 'save_and_upload'
+            for arg in (*OPSI_RECORD_ARGS, 'CombatRecord', 'MeowfficerTalent'):
+                value = old_drop.get(arg, drop[arg])
+                drop[arg] = 'save' if value in ('save', 'save_and_upload') else 'do_not'
             old_priority = deep_get(old, 'General.YukikazeTaskManager.TaskPriorityAdjustment')
             new_priority = deep_get(new, 'General.YukikazeTaskManager.TaskPriorityAdjustment')
             template_priority = deep_get(

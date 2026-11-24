@@ -6,7 +6,7 @@
 from module.island.island import Island
 import module.island_daily_order.assets as daily_order_assets
 from module.island_daily_order.assets import *
-from module.island.assets import ISLAND_BACK, ISLAND_GET, ISLAND_CLICK_SAFE_AREA
+from module.island.assets import ISLAND_BACK, ISLAND_GET, ISLAND_CLICK_SAFE_AREA, ISLAND_LEVEL_UP
 from module.base.button import Button
 from module.ui.page import page_island, page_island_phone
 from module.logger import logger
@@ -53,6 +53,15 @@ class IslandDailyOrder(Island):
 
     # 左侧页面图标检测区域
     LEFT_PANEL_AREA = (60, 60, 832, 580)
+    # 请求地图标记的搜索区域：整个地图（右侧面板从 x≈850 开始）。
+    # 标记的角标可能贴近屏幕顶部或底部，LEFT_PANEL_AREA 会漏掉它们。
+    MARKER_AREA = (0, 0, 850, 720)
+    # 角标位于气泡右上角，点击时向气泡中心偏移，避免点到顶部文字
+    MARKER_TAP_OFFSET = (-35, 35)
+    MARKER_SIMILARITY = 0.75
+    # 同一位置判定距离（像素）与单次 ③ 最多点击次数
+    MARKER_SAME_DISTANCE = 40
+    MARKER_TAP_LIMIT = 15
 
     # 冷却时间 OCR 区域相对于紧急模板匹配左上角的偏移 (x1, y1, x2, y2)
     URGENT_COOLDOWN_OFFSET = (-54, 120, 0, 113)
@@ -77,16 +86,19 @@ class IslandDailyOrder(Island):
         self.device.screenshot()
         urgent_remaining = self._ocr_urgent_remaining()
         if urgent_remaining is None:
-            logger.warning('[岛屿-每日订单] 本周剩余紧急委托次数 OCR 失败，继续保留紧急委托检测')
+            logger.warning('[岛屿-每日订单] 本周剩余加急订单次数 OCR 失败，继续保留加急订单检测')
         elif urgent_remaining == 0:
             # 紧急委托每周一按服务器时间刷新，取下一个服务器周一 0 点
             next_monday = get_nearest_weekday_date(0)
             self.config.IslandDailyOrder_UrgentDetectRefreshTime = next_monday
-            logger.info(f'[岛屿-每日订单] 紧急委托次数已用尽，下次检测: {next_monday}')
+            logger.info(f'[岛屿-每日订单] 加急订单次数已用尽，下次检测: {next_monday}')
 
         # 主流程
         self._first_right_panel_check = True
         self._should_exit_reenter = False
+        # 季节请求（奖杯角标）无法驳回：每次运行只点一次，能交付就交付，否则换下一个请求
+        self._seasonal_tried = False
+        self._seasonal_selected = False
         self.reject_count = self.config.IslandDailyOrder_RejectCount
 
         self._enter_daily_order()
@@ -112,14 +124,14 @@ class IslandDailyOrder(Island):
         try:
             current, _, total = ocr.ocr(self.device.image)
         except (ValueError, TypeError):
-            logger.warning('[岛屿-每日订单] 本周剩余紧急委托次数 OCR 异常')
+            logger.warning('[岛屿-每日订单] 本周剩余加急订单次数 OCR 异常')
             return None
 
         if total != self.URGENT_TOTAL_COUNT:
-            logger.warning(f'[岛屿-每日订单] 本周剩余紧急委托次数 OCR 总次数无效: {current}/{total}')
+            logger.warning(f'[岛屿-每日订单] 本周剩余加急订单次数 OCR 总次数无效: {current}/{total}')
             return None
 
-        logger.info(f'[岛屿-每日订单] 本周剩余紧急委托次数: {current}/{total}')
+        logger.info(f'[岛屿-每日订单] 本周剩余加急订单次数: {current}/{total}')
         return current
 
     def _ocr_cooldown_seconds(self, area=None):
@@ -198,10 +210,10 @@ class IslandDailyOrder(Island):
                 try:
                     refresh_time = datetime.fromisoformat(value)
                 except ValueError:
-                    logger.warning(f'[岛屿-每日订单] 紧急刷新时间格式无效: {value}')
+                    logger.warning(f'[岛屿-每日订单] 加急订单刷新时间格式无效: {value}')
                     return None
         else:
-            logger.warning(f'[岛屿-每日订单] 紧急刷新时间类型无效: {type(value).__name__}')
+            logger.warning(f'[岛屿-每日订单] 加急订单刷新时间类型无效: {type(value).__name__}')
             return None
 
         refresh_time = refresh_time.replace(microsecond=0)
@@ -215,19 +227,49 @@ class IslandDailyOrder(Island):
         region = self.image_crop(self.LEFT_PANEL_AREA, copy=False)
         return template.match(region, similarity=similarity)
 
-    def _find_template_matches(self, template, similarity=0.85):
-        """返回左侧面板中所有匹配位置（全屏坐标中心点）的列表。"""
-        region = self.image_crop(self.LEFT_PANEL_AREA, copy=False)
+    def _find_template_matches(self, template, similarity=None, area=None):
+        """返回地图上所有匹配位置（全屏坐标中心点）的列表。"""
+        if similarity is None:
+            similarity = self.MARKER_SIMILARITY
+        if area is None:
+            area = self.MARKER_AREA
+        region = self.image_crop(area, copy=False)
         matches = template.match_multi(
             region, similarity=similarity, threshold=5,
             name='daily_order_matches'
         )
         results = []
         for m in matches:
-            cx = (m.button[0] + m.button[2]) // 2 + self.LEFT_PANEL_AREA[0]
-            cy = (m.button[1] + m.button[3]) // 2 + self.LEFT_PANEL_AREA[1]
-            results.append((cx, cy))
+            cx = (m.button[0] + m.button[2]) // 2 + area[0]
+            cy = (m.button[1] + m.button[3]) // 2 + area[1]
+            results.append((int(cx), int(cy)))
         return results
+
+    def _find_markers(self):
+        """
+        在当前截图中查找所有请求标记。
+
+        Returns:
+            list[tuple[tuple[int, int], str]]: (角标中心坐标, 类型)，类型为 挑战 / 轻松 / 季节
+        """
+        markers = []
+        for template, label in [
+            (TEMPLATE_DAILY_ORDER_CHALLENGE, '挑战'),
+            (TEMPLATE_DAILY_ORDER_EASY, '轻松'),
+            (TEMPLATE_DAILY_ORDER_SEASONAL, '季节'),
+        ]:
+            for pos in self._find_template_matches(template):
+                markers.append((pos, label))
+        return markers
+
+    def _is_same_marker(self, a, b):
+        return abs(a[0] - b[0]) <= self.MARKER_SAME_DISTANCE and abs(a[1] - b[1]) <= self.MARKER_SAME_DISTANCE
+
+    def _click_marker(self, pos):
+        """点击标记气泡（角标向气泡中心偏移）。"""
+        x = min(max(pos[0] + self.MARKER_TAP_OFFSET[0], 0), self.MARKER_AREA[2] - 1)
+        y = min(max(pos[1] + self.MARKER_TAP_OFFSET[1], 0), self.MARKER_AREA[3] - 1)
+        self._click_position(x, y)
 
     def _click_position(self, x, y):
         """点击全屏坐标 (x, y)。"""
@@ -360,11 +402,11 @@ class IslandDailyOrder(Island):
         # 检测紧急图标，模板漏检时使用固定位置按钮兜底。
         urgent_match = self._template_click_urgent()
         if urgent_match:
-            logger.info('[岛屿-每日订单] 检测到紧急委托')
+            logger.info('[岛屿-每日订单] 检测到加急订单')
         elif self.appear_then_click(DAILY_ORDER_URGENT_SPECIAL_CHECK, interval=2):
-            logger.info('[岛屿-每日订单] 通过固定位置检测到紧急委托')
+            logger.info('[岛屿-每日订单] 通过固定位置检测到加急订单')
         else:
-            logger.info('[岛屿-每日订单] 未检测到紧急图标，跳到 ②')
+            logger.info('[岛屿-每日订单] 未检测到加急订单图标，跳到 ②')
             return 'next'
         urgent_deliver_button = self._get_urgent_deliver_button()
 
@@ -373,16 +415,16 @@ class IslandDailyOrder(Island):
         # 紧急委托没有驳回按钮，先用右侧按钮状态确认已切到紧急委托页。
         self.device.screenshot()
         if self._has_reject_button():
-            logger.warning('[岛屿-每日订单] 选中紧急图标后仍检测到驳回按钮，跳到 ②')
+            logger.warning('[岛屿-每日订单] 选中加急订单图标后仍检测到驳回按钮，跳到 ②')
             return 'next'
 
         # 点击交付（紧急委托有专用交付按钮）
         submit_result = self._submit_order(urgent_deliver_button, must_appear=True)
         if submit_result is None:
-            logger.warning('[岛屿-每日订单] 紧急委托交付按钮未检测到，跳到 ②')
+            logger.warning('[岛屿-每日订单] 加急订单交付按钮未检测到，跳到 ②')
             return 'next'
         if not submit_result:
-            logger.info('[岛屿-每日订单] 紧急委托资源不足')
+            logger.info('[岛屿-每日订单] 加急订单资源不足')
             # OCR 冷却时间（从模板匹配位置下方偏移）
             if urgent_match:
                 mx, my, mw, mh = urgent_match
@@ -392,16 +434,16 @@ class IslandDailyOrder(Island):
             refresh = current_time() + timedelta(seconds=cooldown)
             self.config.IslandDailyOrder_UrgentDetectRefreshTime = \
                 refresh.replace(microsecond=0)
-            logger.info(f'[岛屿-每日订单] 紧急冷却: {cooldown}秒，刷新时间: {refresh}')
+            logger.info(f'[岛屿-每日订单] 加急订单冷却: {cooldown}秒，刷新时间: {refresh}')
             return 'continue'
 
         # 交付成功
-        logger.info('[岛屿-每日订单] 紧急交付成功')
+        logger.info('[岛屿-每日订单] 加急订单交付成功')
 
         # 检测右侧是否为空
         self.device.screenshot()
         if self._is_right_panel_empty():
-            logger.info('[岛屿-每日订单] 紧急交付后右侧为空，退出重进')
+            logger.info('[岛屿-每日订单] 加急订单交付后右侧为空，退出重进')
             return 'reenter'
 
         return 'next'
@@ -431,7 +473,7 @@ class IslandDailyOrder(Island):
 
         # 2) 没有驳回按钮 → 当前是紧急委托页面
         if not self._has_reject_button():
-            logger.info('[岛屿-每日订单] 右侧无驳回按钮（紧急委托页面），跳到 ③')
+            logger.info('[岛屿-每日订单] 右侧无驳回按钮（加急订单页面），跳到 ③')
             return 'to_step3'
 
         # 3) 命中过滤物品则直接驳回，否则尝试交付。
@@ -451,8 +493,15 @@ class IslandDailyOrder(Island):
                     logger.info('[岛屿-每日订单] 交付后右侧非空，退出重进刷新状态')
                     return 'reenter'
 
+            if self._seasonal_selected:
+                # 季节请求无法驳回，留给之后资源足够时交付
+                self._seasonal_selected = False
+                logger.info('[岛屿-每日订单] 季节请求资源不足（无法驳回），跳到 ③')
+                return 'to_step3'
+
             logger.info('[岛屿-每日订单] 订单资源不足，执行驳回')
 
+        self._seasonal_selected = False
         self.appear_then_click(DAILY_ORDER_REJECT, interval=2)
         self.device.sleep(self.FAST_POPUP_CHECK_INTERVAL)
 
@@ -477,43 +526,24 @@ class IslandDailyOrder(Island):
         Returns:
             str: 'reenter' / 'next_day' / 'to_step2' / 'to_step4'
         """
-        # 收集所有挑战和轻松图标的匹配位置
-        all_matches = []
-        for template, label in [
-            (TEMPLATE_DAILY_ORDER_CHALLENGE, '挑战'),
-            (TEMPLATE_DAILY_ORDER_EASY, '轻松'),
-        ]:
-            positions = self._find_template_matches(template)
-            for pos in positions:
-                all_matches.append((pos, template, label))
+        # 每次点击后重新截图并重新查找标记：等待中的标记可能换位置，
+        # 不能沿用第一张截图里的坐标。
+        tapped = []
+        for _ in range(self.MARKER_TAP_LIMIT):
+            markers = [
+                (pos, label) for pos, label in self._find_markers()
+                if not any(self._is_same_marker(pos, t) for t in tapped)
+                and not (label == '季节' and self._seasonal_tried)
+            ]
+            if not markers:
+                break
+            pos, label = markers[0]
+            tapped.append(pos)
+            if label == '季节':
+                self._seasonal_tried = True
 
-        if not all_matches:
-            if self.appear_then_click(DAILY_ORDER_CHALLENGE_EASY_SPECIAL_CHECK, interval=2):
-                logger.info('[岛屿-每日订单] 通过固定位置检测到挑战/轻松委托')
-                self.device.sleep(1)
-                self.device.screenshot()
-                if self._is_preparing():
-                    logger.info('[岛屿-每日订单] 挑战/轻松委托筹备中，进入退出判断')
-                    return 'to_step4'
-                elif self._has_reject_button():
-                    logger.info('[岛屿-每日订单] 挑战/轻松委托已选中，跳到 ② 尝试交付')
-                    return 'to_step2'
-                else:
-                    logger.warning('[岛屿-每日订单] 挑战/轻松委托状态未知，进入退出判断')
-                    return 'to_step4'
-            logger.info('[岛屿-每日订单] 没有更多挑战/轻松图标')
-            return 'to_step4'
-
-        # 逐个处理
-        processed_positions = set()
-        for pos, template, label in all_matches:
-            pos_key = (pos[0] // 10 * 10, pos[1] // 10 * 10)
-            if pos_key in processed_positions:
-                continue
-            processed_positions.add(pos_key)
-
-            logger.info(f'[岛屿-每日订单] 处理 {label} 图标 (pos={pos_key})')
-            self._click_position(pos[0], pos[1])
+            logger.info(f'[岛屿-每日订单] 处理 {label} 图标 (pos={pos})')
+            self._click_marker(pos)
             self.device.sleep(1)
 
             # 检测右侧状态
@@ -523,12 +553,29 @@ class IslandDailyOrder(Island):
                 continue
             elif self._has_reject_button():
                 logger.info(f'[岛屿-每日订单] {label} 已选中，跳到 ② 尝试交付')
+                self._seasonal_selected = label == '季节'
                 return 'to_step2'
             else:
                 logger.warning(f'[岛屿-每日订单] {label} 状态未知，继续下一个')
                 continue
 
-        # 所有图标处理完毕
+        if not tapped:
+            if self.appear_then_click(DAILY_ORDER_CHALLENGE_EASY_SPECIAL_CHECK, interval=2):
+                logger.info('[岛屿-每日订单] 通过固定位置检测到挑战/轻松订单')
+                self.device.sleep(1)
+                self.device.screenshot()
+                if self._is_preparing():
+                    logger.info('[岛屿-每日订单] 挑战/轻松订单筹备中，进入退出判断')
+                    return 'to_step4'
+                elif self._has_reject_button():
+                    logger.info('[岛屿-每日订单] 挑战/轻松订单已选中，跳到 ② 尝试交付')
+                    return 'to_step2'
+                else:
+                    logger.warning('[岛屿-每日订单] 挑战/轻松订单状态未知，进入退出判断')
+                    return 'to_step4'
+            logger.info('[岛屿-每日订单] 没有更多挑战/轻松图标')
+            return 'to_step4'
+
         logger.info('[岛屿-每日订单] 所有挑战/轻松图标已处理')
         return 'to_step4'
 
@@ -612,7 +659,7 @@ class IslandDailyOrder(Island):
             match = self._template_match_urgent(template, similarity=similarity)
             if not match:
                 continue
-            logger.info(f'[岛屿-每日订单] 紧急委托模板匹配: {name}')
+            logger.info(f'[岛屿-每日订单] 加急订单模板匹配: {name}')
             mx, my, tw, th = match
             self._click_position(mx + tw // 2, my + th // 2)
             return match
@@ -676,6 +723,11 @@ class IslandDailyOrder(Island):
             logger.info('[岛屿-每日订单] 检测到订单等级升级，点击安全区域关闭')
             self.device.click(ISLAND_CLICK_SAFE_AREA)
             return True
+        if self.appear(ISLAND_LEVEL_UP, offset=(20, 20)):
+            # 交付订单使岛屿升级时出现的全屏「LEVEL UP」，点击任意处关闭
+            logger.info('[岛屿-每日订单] 检测到岛屿等级提升，点击安全区域关闭')
+            self.device.click(ISLAND_CLICK_SAFE_AREA)
+            return True
         if self.appear(ISLAND_GET, offset=30):
             self.device.click(ISLAND_CLICK_SAFE_AREA)
             return True
@@ -689,6 +741,11 @@ class IslandDailyOrder(Island):
             self.device.screenshot()
             if self.appear(DAILY_ORDER_LEVEL_UP):
                 logger.info('[岛屿-每日订单] 检测到订单等级升级，点击安全区域关闭')
+                self.device.click(ISLAND_CLICK_SAFE_AREA)
+                handled = True
+                continue
+            if self.appear(ISLAND_LEVEL_UP, offset=(20, 20)):
+                logger.info('[岛屿-每日订单] 检测到岛屿等级提升，点击安全区域关闭')
                 self.device.click(ISLAND_CLICK_SAFE_AREA)
                 handled = True
                 continue
